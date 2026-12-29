@@ -1,0 +1,793 @@
+/**
+ *  Nest Thermostat Connect for Hubitat
+ *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
+ *  License: GPL-3.0
+ *
+ *  Version: 1.0.0
+ *  Changelog:
+ *    1.0.0 (2026-12-28) - Initial release: Google sign-in, thermostat discovery, mode, setpoints,
+ *                         Eco, fan timer, humidity, HVAC state, offline / sign-in alerts.
+ *
+ *  Connects Nest thermostats (including the Nest Learning Thermostat, 4th gen) to Hubitat through
+ *  Google's Smart Device Management (SDM) API. This is a cloud connection: no internet, no control.
+ *
+ *  Requirements:
+ *    - Google Device Access project and OAuth client (the ones used by "Nest Camera Stream" work)
+ *    - OAuth client redirect URI: https://cloud.hubitat.com/oauth/stateredirect
+ *    - The "Nest Thermostat Connect Device" driver
+ *    - OAuth enabled for this app (Apps Code > OAuth > Enable)
+ *
+ *  Google's limits: https://developers.google.com/nest/device-access/project/limits
+ *    5 commands a minute and 100 an hour per thermostat; 5 device-list reads a minute per account.
+ */
+
+import groovy.json.JsonOutput
+import groovy.transform.Field
+import java.util.concurrent.ConcurrentHashMap
+
+@Field static final String APP_VERSION  = "1.0.0"
+@Field static final String APP_NAME     = "Nest Thermostat Connect"
+@Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
+@Field static final String NAMESPACE    = "rdrcode"
+@Field static final String DNI_PREFIX   = "nesttstat-"
+@Field static final String SDM_BASE     = "https://smartdevicemanagement.googleapis.com"
+@Field static final String TOKEN_URI    = "https://oauth2.googleapis.com/token"
+@Field static final String REDIRECT     = "https://cloud.hubitat.com/oauth/stateredirect"
+@Field static final String SDM_SCOPE    = "https://www.googleapis.com/auth/sdm.service"
+@Field static final String TRAIT        = "sdm.devices.traits."
+@Field static final String COMMAND      = "sdm.devices.commands."
+@Field static final int HTTP_TIMEOUT    = 20      // seconds
+@Field static final int RETRY_SECONDS   = 65      // just over Google's one-minute window
+@Field static final int MAX_ATTEMPTS    = 4
+@Field static final int FAILS_TO_ALERT  = 5       // failed updates in a row
+@Field static final BigDecimal MIN_C    = 9.0     // Nest's range: 9-32 C / 50-90 F
+@Field static final BigDecimal MAX_C    = 32.23
+// Setpoint changes waiting to be sent, so dragging a slider sends one command
+@Field static ConcurrentHashMap<String, BigDecimal> pendingTemps = new ConcurrentHashMap<>()
+
+definition(
+    name: "Nest Thermostat Connect",
+    namespace: "rdrcode",
+    author: "RDR",
+    description: "Control Nest thermostats (including the 4th gen Learning Thermostat) from Hubitat",
+    category: "Climate Control",
+    iconUrl: "",
+    iconX2Url: "",
+    oauth: true,
+    singleInstance: true,
+    importUrl: "https://raw.githubusercontent.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/main/NestThermostat-App.groovy"
+)
+
+preferences {
+    page(name: "mainPage")
+}
+
+mappings {
+    path("/handleAuth") { action: [GET: "handleAuth"] }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Setup page                                                         */
+/* ------------------------------------------------------------------ */
+
+def mainPage() {
+    if (app.getInstallationState() != "COMPLETE") {
+        return dynamicPage(name: "mainPage", title: APP_NAME, install: true, uninstall: true) {
+            section { paragraph "Tap <b>Done</b> to install the app, then open it again from the <i>Apps</i> page to set it up." }
+        }
+    }
+    if (!state.accessToken) {
+        try {
+            createAccessToken()
+        } catch (e) {
+            return dynamicPage(name: "mainPage", title: APP_NAME, install: true, uninstall: true) {
+                section {
+                    paragraph "<b>OAuth is not enabled for this app.</b> Go to <i>Apps Code</i>, open <i>${APP_NAME}</i>, " +
+                              "click <i>OAuth</i>, then <i>Enable OAuth in App</i>, save, and reopen this page."
+                }
+            }
+        }
+    }
+
+    dynamicPage(name: "mainPage", title: APP_NAME, install: true, uninstall: true) {
+        section("1. Google credentials") {
+            input "projectId", "text", title: "Device Access Project ID", required: true, submitOnChange: true
+            input "clientId", "text", title: "OAuth Client ID", required: true, submitOnChange: true
+            input "clientSecret", "password", title: "OAuth Client Secret", required: true, submitOnChange: true
+            paragraph "<small>Already using Nest Camera Stream? Enter the same three values here. " +
+                      "The OAuth client must list this redirect URI: <code>${REDIRECT}</code></small>"
+        }
+
+        if (settings.projectId && settings.clientId && settings.clientSecret) {
+            section("2. Authorize") {
+                if (atomicState.refreshToken && atomicState.authError) {
+                    paragraph "<span style='color:red'>✖ ${esc(atomicState.authError)}</span>"
+                } else if (atomicState.refreshToken) {
+                    paragraph "<span style='color:green'>✔ Connected to Google</span>"
+                } else {
+                    paragraph "Not connected yet."
+                }
+                href url: authUrl(), style: "external", required: false,
+                     title: atomicState.refreshToken ? "Re-authorize with Google" : "Authorize with Google",
+                     description: "Turn on every thermostat you want, and leave any cameras that are already on switched on."
+            }
+        }
+
+        if (atomicState.refreshToken) {
+            section("3. Thermostats") {
+                input "discover", "button", title: "Refresh thermostat list"
+                if (atomicState.discoverError) paragraph "<span style='color:red'>${esc(atomicState.discoverError)}</span>"
+                Map known = atomicState.known ?: [:]
+                if (known) {
+                    input "selected", "enum", title: "Thermostats to add to this hub", options: known,
+                          multiple: true, required: false, submitOnChange: true
+                } else {
+                    paragraph "No thermostats found yet. Tap <i>Refresh thermostat list</i>."
+                }
+                (settings.selected ?: []).each { id ->
+                    Map t = snapshot(id as String)
+                    if (t) paragraph "<small><b>${esc(known[id])}</b>: ${esc(summary(t))}</small>"
+                }
+            }
+            section("4. Options") {
+                input "pollMinutes", "enum", title: "Get updates from Google every",
+                      options: ["1": "1 minute", "5": "5 minutes", "10": "10 minutes"], defaultValue: "1", required: true
+                input "exitEco", "bool", defaultValue: false,
+                      title: "Turn Eco off when Hubitat changes a temperature (otherwise the change is ignored during Eco)"
+                input "notifyDevices", "capability.notification", multiple: true, required: false,
+                      title: "Notify when a thermostat goes offline or Google sign-in stops working"
+                input "logEnable", "bool", title: "Debug logging (turns off after 30 minutes)", defaultValue: false
+            }
+        }
+
+        section { paragraph "<small>${APP_NAME} v${APP_VERSION}</small>" }
+    }
+}
+
+private String summary(Map t) {
+    if (!t.online) return "offline"
+    String s = "${toHub(t.ambientC, 1)}°${location.temperatureScale}, ${hubMode(t.mode)}"
+    if (t.eco) s += " (Eco)"
+    return "${s}, ${operatingState(t)}"
+}
+
+def appButtonHandler(btn) {
+    if (btn == "discover") discoverThermostats()
+}
+
+/* ------------------------------------------------------------------ */
+/*  Lifecycle                                                          */
+/* ------------------------------------------------------------------ */
+
+def installed() { initialize() }
+
+def updated() {
+    unschedule()
+    initialize()
+}
+
+def uninstalled() {
+    // Google access is deliberately not revoked: revoking would also sign out other apps
+    // that use the same OAuth client, such as Nest Camera Stream.
+    getChildDevices().each { deleteChildDevice(it.deviceNetworkId) }
+}
+
+def initialize() {
+    log.info "${APP_NAME} v${APP_VERSION} initialized"
+    syncChildDevices()
+    setChildStatus(atomicState.authError ? "re-authorization needed" : (atomicState.refreshToken ? "ok" : "not connected"))
+    startPolling()
+    if (settings.logEnable) runIn(1800, "logsOff")
+}
+
+private void startPolling() {
+    if (!atomicState.refreshToken) return
+    // Random second, so two hubs on one Google account don't ask at the same moment
+    int sec = new Random().nextInt(50) + 5
+    String every = settings.pollMinutes ?: "1"
+    schedule(every == "1" ? "${sec} * * * * ?" : "${sec} 0/${every} * * * ?", "pollGoogle")
+    runIn(2, "pollGoogle")
+}
+
+def logsOff() {
+    app.updateSetting("logEnable", [value: "false", type: "bool"])
+    log.info "${APP_NAME}: debug logging turned off"
+}
+
+private void syncChildDevices() {
+    List ids = (settings.selected ?: []) as List
+    Set wanted = ids.collect { dni(it as String) } as Set
+    getChildDevices().each { d ->
+        if (!wanted.contains(d.deviceNetworkId)) {
+            log.info "Removing ${d.displayName}"
+            deleteChildDevice(d.deviceNetworkId)
+        }
+    }
+    ids.each { id ->
+        if (getChildDevice(dni(id as String))) return
+        String label = atomicState.known?.get(id) ?: "Nest Thermostat"
+        try {
+            addChildDevice(NAMESPACE, CHILD_DRIVER, dni(id as String), [name: CHILD_DRIVER, label: label, isComponent: false])
+        } catch (e) {
+            log.error "Couldn't create a device for ${label}. Is the '${CHILD_DRIVER}' driver installed? ${e.message}"
+        }
+    }
+}
+
+private String dni(String id) { return DNI_PREFIX + id }
+private String idOf(String dni) { return dni.substring(DNI_PREFIX.length()) }
+private String nameOf(String id) { return getChildDevice(dni(id))?.displayName ?: atomicState.known?.get(id) ?: "Nest thermostat" }
+
+private void setChildStatus(String v) {
+    getChildDevices().each { it.applyEvents([[name: "status", value: v]]) }
+}
+
+private void alert(String msg) {
+    log.warn "${APP_NAME}: ${msg}"
+    settings.notifyDevices?.each { it.deviceNotification(msg) }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Google OAuth                                                       */
+/* ------------------------------------------------------------------ */
+
+private String enc(String s) { return URLEncoder.encode(s, "UTF-8") }
+
+private String authUrl() {
+    // One-time code so the callback only accepts sign-ins started here. Kept short because
+    // Hubitat's cloud relay rejects long callback URLs.
+    if (!atomicState.oauthNonce) atomicState.oauthNonce = UUID.randomUUID().toString().replace("-", "").take(16)
+    String st = "${getHubUID()}/apps/${app.id}/handleAuth?access_token=${state.accessToken}&nonce=${atomicState.oauthNonce}"
+    return "https://nestservices.google.com/partnerconnections/${enc(settings.projectId.trim())}/auth" +
+           "?redirect_uri=${enc(REDIRECT)}" +
+           "&access_type=offline&prompt=consent" +
+           "&client_id=${enc(settings.clientId.trim())}" +
+           "&response_type=code" +
+           "&scope=${enc(SDM_SCOPE)}" +
+           "&state=${enc(st)}"
+}
+
+def handleAuth() {
+    if (!atomicState.oauthNonce || params.nonce != atomicState.oauthNonce) {
+        log.warn "Rejected a Google sign-in callback with a missing or used code"
+        return htmlPage(403, "Authorization failed", "This sign-in link is invalid or was already used. Start again from the Hubitat app.")
+    }
+    atomicState.oauthNonce = null
+    if (!params.code) {
+        return htmlPage(400, "Authorization failed", "Google didn't return a code: ${params.error ?: 'unknown error'}")
+    }
+    try {
+        postToken([code: params.code, grant_type: "authorization_code", redirect_uri: REDIRECT])
+    } catch (e) {
+        log.error "Google sign-in failed: ${errText(e)}"
+        return htmlPage(500, "Authorization failed", errText(e))
+    }
+    discoverThermostats()   // Google needs one device list call to finish the authorization
+    unschedule("pollGoogle")
+    startPolling()
+    return htmlPage(200, "Connected", "${APP_NAME} is connected to Google. Close this window and go back to the app in Hubitat.")
+}
+
+private void postToken(Map extra) {
+    httpPost([uri: TOKEN_URI,
+              requestContentType: "application/x-www-form-urlencoded",
+              contentType: "application/json",
+              timeout: HTTP_TIMEOUT,
+              body: [client_id: settings.clientId.trim(), client_secret: settings.clientSecret.trim()] + extra]) { resp ->
+        atomicState.googleToken = resp.data.access_token
+        atomicState.googleTokenExpires = now() + ((resp.data.expires_in ?: 3600) as long) * 1000L
+        if (resp.data.refresh_token) atomicState.refreshToken = resp.data.refresh_token
+    }
+    atomicState.nextTokenTry = 0
+    if (atomicState.authError) {
+        atomicState.authError = null
+        setChildStatus("ok")
+        log.info "Google authorization restored"
+    }
+}
+
+private boolean tokenValid(long marginMs) {
+    return atomicState.googleToken && now() < ((atomicState.googleTokenExpires ?: 0) as long) - marginMs
+}
+
+// Returns null when there's no usable token (never an expired one)
+private String googleToken() {
+    if (!tokenValid(120000L) && atomicState.refreshToken && now() >= ((atomicState.nextTokenTry ?: 0) as long)) {
+        try {
+            postToken([refresh_token: atomicState.refreshToken, grant_type: "refresh_token"])
+            logDebug "Google token refreshed"
+        } catch (e) {
+            int code = httpStatus(e)
+            if (code == 400 || code == 401) {
+                // Refresh token expired (7-day limit while the consent screen is in Testing) or access was removed
+                atomicState.nextTokenTry = now() + 1800000L
+                if (!atomicState.authError) {
+                    atomicState.authError = "Google sign-in has expired. Re-authorize in the Hubitat app. (${errText(e)})".toString()
+                    setChildStatus("re-authorization needed")
+                    alert("Google sign-in for your Nest thermostats has expired. Open ${APP_NAME} in Hubitat and tap Re-authorize.")
+                }
+            } else {
+                atomicState.nextTokenTry = now() + 20000L
+                log.warn "Google token refresh failed (will retry): ${errText(e)}"
+            }
+        }
+    }
+    return tokenValid(0L) ? atomicState.googleToken : null
+}
+
+/* ------------------------------------------------------------------ */
+/*  Reading from Google                                                */
+/* ------------------------------------------------------------------ */
+
+private String enterprise() { return "/v1/enterprises/${settings.projectId.trim()}" }
+
+private def sdmGet(String path) {
+    String token = googleToken()
+    if (!token) throw new Exception(atomicState.authError ?: "no Google access token, try again in a minute")
+    def out = null
+    httpGet([uri: SDM_BASE, path: enterprise() + path, timeout: HTTP_TIMEOUT, contentType: "application/json",
+             headers: [Authorization: "Bearer ${token}".toString()]]) { resp -> out = resp.data }
+    return out
+}
+
+def discoverThermostats() {
+    atomicState.discoverError = null
+    try {
+        List devices = (sdmGet("/devices")?.devices ?: []).findAll { isThermostat(it) }
+        Map homes = [:]
+        try {
+            sdmGet("/structures")?.structures?.each { s ->
+                homes[lastPart(s.name)] = s.traits?.get("sdm.structures.traits.Info")?.customName
+            }
+        } catch (e) { logDebug "Couldn't read home names: ${errText(e)}" }
+
+        Map found = [:]
+        devices.each { dev ->
+            def room = dev.parentRelations ? dev.parentRelations[0] : null
+            String label = dev.traits?.get(TRAIT + "Info")?.customName ?: room?.displayName ?: "Nest"
+            if (!label.toLowerCase().contains("thermostat")) label += " Thermostat"
+            List parts = (room?.parent ?: "").toString().tokenize("/")
+            int i = parts.indexOf("structures")
+            String home = (i >= 0 && parts.size() > i + 1) ? homes[parts[i + 1]] : null
+            found[lastPart(dev.name)] = home ? "${home} - ${label}".toString() : label
+        }
+        if (!found) {
+            atomicState.discoverError = "Google returned no thermostats. Tap Re-authorize and switch on your thermostats on the Nest permissions screen."
+            return
+        }
+        // Keep thermostats that are in use even if Google leaves them out this time
+        Map old = (atomicState.known ?: [:]).findAll { k, v -> (settings.selected ?: []).contains(k) }
+        atomicState.known = old + found
+        saveSnapshots(devices)
+        log.info "Found ${found.size()} Nest thermostat(s)"
+    } catch (e) {
+        atomicState.discoverError = "Couldn't list thermostats: ${errText(e)}".toString()
+        log.error atomicState.discoverError
+    }
+}
+
+// Called by the device's Refresh. Spaced out to stay inside Google's list limit.
+def requestPoll() {
+    long since = now() - ((atomicState.lastPoll ?: 0) as long)
+    runIn(since > 20000L ? 1 : 20, "pollGoogle")
+}
+
+def pollGoogle() {
+    if (!atomicState.refreshToken || !settings.selected) return
+    atomicState.lastPoll = now()
+    String token = googleToken()
+    if (!token) {
+        if (!atomicState.authError) pollFailed("no Google access token")
+        return
+    }
+    asynchttpGet("handlePoll", [uri: SDM_BASE, path: enterprise() + "/devices", timeout: HTTP_TIMEOUT,
+                                contentType: "application/json",
+                                headers: [Authorization: "Bearer ${token}".toString()]], [started: now()])
+}
+
+def handlePoll(resp, data) {
+    if (resp.hasError() || resp.status != 200) {
+        if (resp.status == 401) atomicState.googleTokenExpires = 0
+        String why = "${resp.status}"
+        try { why += " ${resp.getErrorMessage() ?: ''}" } catch (ignored) {}
+        pollFailed(why)
+        return
+    }
+    // A command went out while this was in flight, so the answer may be out of date
+    if (((atomicState.lastCommand ?: 0) as long) >= (data.started as long)) {
+        logDebug "Skipped an update that started before the last command"
+        runIn(6, "pollGoogle")
+        return
+    }
+    if (((atomicState.pollFails ?: 0) as int) >= FAILS_TO_ALERT) {
+        setChildStatus("ok")
+        alert("Nest thermostats are reachable through Google again.")
+    }
+    atomicState.pollFails = 0
+
+    List devices
+    try {
+        devices = (resp.getJson()?.devices ?: []).findAll { isThermostat(it) }
+    } catch (e) {
+        pollFailed("unreadable answer: ${e.message}")
+        return
+    }
+    List ids = saveSnapshots(devices)
+    settings.selected.each { id ->
+        if (ids.contains(id)) publish(id as String)
+        else setHealth(id as String, false, "is no longer in Google's device list. Re-authorize and switch it on")
+    }
+}
+
+private void pollFailed(String why) {
+    int n = ((atomicState.pollFails ?: 0) as int) + 1
+    atomicState.pollFails = n
+    log.warn "Couldn't get thermostat updates from Google (${n} in a row): ${why}"
+    if (n == FAILS_TO_ALERT) {
+        setChildStatus("Google unreachable")
+        alert("Hubitat can't reach your Nest thermostats through Google. The thermostats keep running on their own.")
+    }
+}
+
+private boolean isThermostat(dev) { return dev?.type == "sdm.devices.types.THERMOSTAT" }
+private String lastPart(name) { return name.toString().tokenize("/").last() }
+
+/* ------------------------------------------------------------------ */
+/*  Thermostat state (temperatures kept in Celsius, as Google sends)   */
+/* ------------------------------------------------------------------ */
+
+Map parseThermostat(dev) {
+    Map tr = dev.traits ?: [:]
+    Map eco = tr[TRAIT + "ThermostatEco"] ?: [:]
+    Map mode = tr[TRAIT + "ThermostatMode"] ?: [:]
+    Map sp = tr[TRAIT + "ThermostatTemperatureSetpoint"] ?: [:]
+    Map fan = tr[TRAIT + "Fan"] ?: [:]
+    return [online  : tr[TRAIT + "Connectivity"]?.status != "OFFLINE",
+            ambientC: tr[TRAIT + "Temperature"]?.ambientTemperatureCelsius,
+            humidity: tr[TRAIT + "Humidity"]?.ambientHumidityPercent,
+            mode    : mode.mode,
+            modes   : mode.availableModes ?: [],
+            eco     : eco.mode == "MANUAL_ECO",
+            ecoHeatC: eco.heatCelsius,
+            ecoCoolC: eco.coolCelsius,
+            hvac    : tr[TRAIT + "ThermostatHvac"]?.status,
+            heatC   : sp.heatCelsius,
+            coolC   : sp.coolCelsius,
+            hasFan  : fan.timerMode != null,
+            fanOn   : fan.timerMode == "ON",
+            fanEnds : fan.timerMode == "ON" ? fan.timerTimeout : null]
+}
+
+private List saveSnapshots(List devices) {
+    Map snaps = atomicState.snaps ?: [:]
+    List ids = devices.collect { dev ->
+        String id = lastPart(dev.name)
+        snaps[id] = parseThermostat(dev)
+        return id
+    }
+    atomicState.snaps = snaps
+    return ids
+}
+
+private Map snapshot(String id) { return atomicState.snaps?.get(id) as Map }
+
+// What we expect after a successful command; the next update from Google confirms it
+private void updateSnapshot(String id, Map changes) {
+    Map snaps = atomicState.snaps ?: [:]
+    snaps[id] = (snaps[id] ?: [:]) + changes
+    atomicState.snaps = snaps
+    publish(id)
+}
+
+private void setHealth(String id, boolean online, String why) {
+    def d = getChildDevice(dni(id))
+    if (!d) return
+    String before = d.currentValue("healthStatus")
+    d.applyEvents([[name: "healthStatus", value: online ? "online" : "offline"]])
+    if (!online && before != "offline") alert("${d.displayName} ${why}.")
+    if (online && before == "offline") alert("${d.displayName} is back online.")
+}
+
+private void publish(String id) {
+    def d = getChildDevice(dni(id))
+    Map t = snapshot(id)
+    if (!d || !t) return
+    d.applyEvents(buildEvents(t))
+    setHealth(id, t.online as boolean, "is offline")
+}
+
+List buildEvents(Map t) {
+    String unit = "°${location.temperatureScale}".toString()
+    // In Eco the thermostat works to its Eco temperatures and Google hides the normal ones
+    def heatC = t.eco ? t.ecoHeatC : t.heatC
+    def coolC = t.eco ? t.ecoCoolC : t.coolC
+    String op = operatingState(t)
+    List ev = []
+    ev << [name: "supportedThermostatModes", value: JsonOutput.toJson(t.modes.collect { hubMode(it) })]
+    ev << [name: "supportedThermostatFanModes", value: JsonOutput.toJson(t.hasFan ? ["auto", "on"] : ["auto"])]
+    ev << [name: "temperature", value: toHub(t.ambientC, 1), unit: unit]
+    ev << [name: "humidity", value: t.humidity, unit: "%"]
+    ev << [name: "thermostatMode", value: hubMode(t.mode)]
+    ev << [name: "ecoMode", value: t.eco ? "on" : "off"]
+    ev << [name: "ecoHeatingSetpoint", value: setpointToHub(t.ecoHeatC), unit: unit]
+    ev << [name: "ecoCoolingSetpoint", value: setpointToHub(t.ecoCoolC), unit: unit]
+    if (t.mode in ["HEAT", "HEATCOOL"]) ev << [name: "heatingSetpoint", value: setpointToHub(heatC), unit: unit]
+    if (t.mode in ["COOL", "HEATCOOL"]) ev << [name: "coolingSetpoint", value: setpointToHub(coolC), unit: unit]
+    ev << [name: "thermostatSetpoint", value: setpointToHub(activeSetpoint(t, heatC, coolC, op)), unit: unit]
+    ev << [name: "thermostatOperatingState", value: op]
+    ev << [name: "thermostatFanMode", value: t.fanOn ? "on" : "auto"]
+    ev << [name: "fanTimerEnds", value: t.fanEnds ?: "not running"]
+    return ev.findAll { it.value != null }
+}
+
+private def activeSetpoint(Map t, heatC, coolC, String op) {
+    if (t.mode == "HEAT") return heatC
+    if (t.mode == "COOL") return coolC
+    if (t.mode != "HEATCOOL") return null
+    if (heatC == null || coolC == null) return heatC ?: coolC
+    if (op == "heating") return heatC
+    if (op == "cooling" || t.ambientC == null) return coolC
+    BigDecimal a = t.ambientC as BigDecimal
+    return (a - (heatC as BigDecimal)).abs() <= ((coolC as BigDecimal) - a).abs() ? heatC : coolC
+}
+
+private String operatingState(Map t) {
+    if (t.hvac == "HEATING") return "heating"
+    if (t.hvac == "COOLING") return "cooling"
+    return t.fanOn ? "fan only" : "idle"
+}
+
+private String hubMode(m) { return m == null ? null : (m == "HEATCOOL" ? "auto" : m.toString().toLowerCase()) }
+
+private boolean usesF() { return location.temperatureScale == "F" }
+
+BigDecimal toHub(c, int decimals) {
+    if (c == null) return null
+    BigDecimal v = c as BigDecimal
+    if (usesF()) v = v * 1.8 + 32
+    return v.setScale(decimals, BigDecimal.ROUND_HALF_UP)
+}
+
+// Nest works in whole degrees F or half degrees C
+BigDecimal setpointToHub(c) {
+    if (c == null) return null
+    if (usesF()) return toHub(c, 0)
+    return ((c as BigDecimal) * 2).setScale(0, BigDecimal.ROUND_HALF_UP) / 2
+}
+
+BigDecimal toCelsius(temp) {
+    BigDecimal v = temp as BigDecimal
+    if (usesF()) v = (v - 32) / 1.8
+    return v.setScale(4, BigDecimal.ROUND_HALF_UP)
+}
+
+// Smallest gap Nest allows between heat and cool: 1.5 C / 3 F
+private BigDecimal minGap() { return usesF() ? 1.6666 : 1.5 }
+
+/* ------------------------------------------------------------------ */
+/*  Commands from the devices                                          */
+/* ------------------------------------------------------------------ */
+
+def childSetMode(String dni, String mode) {
+    String want = mode?.toLowerCase() == "auto" ? "HEATCOOL" : mode?.toUpperCase()
+    startAction(idOf(dni), "mode", [mode: want])
+}
+
+def childSetEco(String dni, boolean on) { startAction(idOf(dni), "mode", [eco: on]) }
+
+def childSetFan(String dni, int minutes) { startAction(idOf(dni), "fan", [minutes: minutes]) }
+
+def childSetpoints(String dni, heatTemp, coolTemp) {
+    String id = idOf(dni)
+    Map temps = [heat: heatTemp, cool: coolTemp].findAll { k, v -> v != null }.collectEntries { k, v -> [(k): toCelsius(v)] }
+    if (temps.any { k, v -> v < MIN_C || v > MAX_C }) {
+        log.warn "${nameOf(id)}: temperature change ignored. Nest accepts ${usesF() ? '50 to 90°F' : '9 to 32°C'}."
+        return
+    }
+    temps.each { k, v -> pendingTemps.put(pendingKey(id, k as String), v as BigDecimal) }
+    runInMillis(1200, "sendPendingTemps")
+}
+
+private String pendingKey(String id, String which) { return "${app.id}:${id}:${which}".toString() }
+
+def sendPendingTemps() {
+    (settings.selected ?: []).each { id ->
+        BigDecimal h = pendingTemps.remove(pendingKey(id as String, "heat"))
+        BigDecimal c = pendingTemps.remove(pendingKey(id as String, "cool"))
+        if (h != null || c != null) startAction(id as String, "temps", [heat: h, cool: c])
+    }
+}
+
+// kind: "mode" (mode and Eco), "temps" or "fan". A newer action of the same kind cancels older retries.
+private void startAction(String id, String kind, Map want) {
+    Map latest = atomicState.latest ?: [:]
+    String key = "${id}:${kind}".toString()
+    long seq = Math.max(now(), ((latest[key] ?: 0) as long) + 1)
+    latest[key] = seq
+    atomicState.latest = latest
+    runAction([id: id, kind: kind, want: want, seq: seq, attempt: 1])
+}
+
+def runAction(Map a) {
+    String id = a.id
+    if ((atomicState.latest?.get("${id}:${a.kind}".toString()) ?: 0) as long != a.seq as long) return   // replaced
+    String result
+    if (!snapshot(id)) result = fetchOne(id) ? "ok" : "retry"
+    if (result != "retry") {
+        if (a.kind == "mode") result = doMode(id, a.want as Map)
+        else if (a.kind == "fan") result = doFan(id, a.want.minutes as int)
+        else result = doTemps(id, a.want as Map)
+    }
+    if (result == "retry") {
+        if ((a.attempt as int) < MAX_ATTEMPTS) {
+            log.warn "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
+            runIn(RETRY_SECONDS, "runAction", [data: a + [attempt: (a.attempt as int) + 1], overwrite: false])
+        } else {
+            alert("${nameOf(id)}: a ${a.kind == 'temps' ? 'temperature' : a.kind} change could not be sent after ${MAX_ATTEMPTS} tries.")
+        }
+    }
+    runIn(6, "pollGoogle")
+}
+
+private String doMode(String id, Map want) {
+    Map t = snapshot(id)
+    if (want.eco != null) {
+        String r = sendCommand(id, "ThermostatEco.SetMode", [mode: want.eco ? "MANUAL_ECO" : "OFF"])
+        if (r == "ok") updateSnapshot(id, [eco: want.eco, stale: true])
+        return r
+    }
+    if (!(want.mode in t.modes)) {
+        log.warn "${nameOf(id)}: mode '${hubMode(want.mode)}' isn't available. Options: ${t.modes.collect { hubMode(it) }.join(', ')}"
+        return "fail"
+    }
+    if (t.eco) {   // asking for a mode ends Eco
+        String r = sendCommand(id, "ThermostatEco.SetMode", [mode: "OFF"])
+        if (r != "ok") return r
+        updateSnapshot(id, [eco: false, stale: true])
+    }
+    String r = sendCommand(id, "ThermostatMode.SetMode", [mode: want.mode])
+    if (r == "ok") updateSnapshot(id, [mode: want.mode, stale: true])
+    return r
+}
+
+private String doFan(String id, int minutes) {
+    if (!snapshot(id).hasFan) {
+        log.warn "${nameOf(id)}: Google reports no fan control for this thermostat"
+        return "fail"
+    }
+    Map p = minutes > 0 ? [timerMode: "ON", duration: "${minutes * 60}s".toString()] : [timerMode: "OFF"]
+    String r = sendCommand(id, "Fan.SetTimer", p)
+    if (r == "ok") updateSnapshot(id, [fanOn: minutes > 0, fanEnds: null])
+    return r
+}
+
+private String doTemps(String id, Map want) {
+    Map t = snapshot(id)
+    if (t.eco) {
+        if (!settings.exitEco) {
+            log.warn "${nameOf(id)}: temperature change ignored because Eco is on"
+            return "fail"
+        }
+        String r = sendCommand(id, "ThermostatEco.SetMode", [mode: "OFF"])
+        if (r != "ok") return r
+        updateSnapshot(id, [eco: false, stale: true])
+        t = snapshot(id)
+    }
+    // After a mode or Eco change we don't know the thermostat's other setpoint yet
+    if (t.mode == "HEATCOOL" && t.stale && (want.heat == null || want.cool == null)) {
+        if (!fetchOne(id)) return "retry"
+        t = snapshot(id)
+    }
+    BigDecimal h = want.heat as BigDecimal
+    BigDecimal c = want.cool as BigDecimal
+    String r
+    if (t.mode == "HEAT" && h != null) {
+        r = sendCommand(id, "ThermostatTemperatureSetpoint.SetHeat", [heatCelsius: h])
+        if (r == "ok") updateSnapshot(id, [heatC: h])
+    } else if (t.mode == "COOL" && c != null) {
+        r = sendCommand(id, "ThermostatTemperatureSetpoint.SetCool", [coolCelsius: c])
+        if (r == "ok") updateSnapshot(id, [coolC: c])
+    } else if (t.mode == "HEATCOOL") {
+        Map range = resolveRange(h, c, t.heatC as BigDecimal, t.coolC as BigDecimal)
+        if (!range) {
+            log.warn "${nameOf(id)}: temperature change ignored. Cool must be at least ${usesF() ? '3°F' : '1.5°C'} above heat, within Nest's range."
+            return "fail"
+        }
+        r = sendCommand(id, "ThermostatTemperatureSetpoint.SetRange", [heatCelsius: range.heat, coolCelsius: range.cool])
+        if (r == "ok") updateSnapshot(id, [heatC: range.heat, coolC: range.cool])
+    } else {
+        log.warn "${nameOf(id)}: ${h != null ? 'heating' : 'cooling'} setpoint ignored because the thermostat is in ${hubMode(t.mode)} mode"
+        return "fail"
+    }
+    return r
+}
+
+// Changing one side moves the other only if they'd be too close. Returns null if it can't work.
+Map resolveRange(BigDecimal h, BigDecimal c, BigDecimal nowHeat, BigDecimal nowCool) {
+    BigDecimal gap = minGap()
+    BigDecimal slack = 0.001
+    if (h != null && c != null) {
+        if (c - h < gap - slack) return null
+    } else if (h != null) {
+        if (nowCool == null) return null
+        c = nowCool - h < gap - slack ? h + gap : nowCool
+    } else {
+        if (nowHeat == null) return null
+        h = c - nowHeat < gap - slack ? c - gap : nowHeat
+    }
+    if (h < MIN_C || c > MAX_C) return null
+    return [heat: h, cool: c]
+}
+
+// One thermostat, right now
+private boolean fetchOne(String id) {
+    try {
+        def dev = sdmGet("/devices/${id}")
+        if (!dev?.traits) return false
+        Map snaps = atomicState.snaps ?: [:]
+        snaps[id] = parseThermostat(dev)
+        atomicState.snaps = snaps
+        return true
+    } catch (e) {
+        log.warn "${nameOf(id)}: couldn't read the thermostat: ${errText(e)}"
+        return false
+    }
+}
+
+// Returns "ok", "retry" (rate limit, network, Google trouble) or "fail" (Google said no)
+private String sendCommand(String id, String command, Map params, boolean retried = false) {
+    String token = googleToken()
+    if (!token) {
+        log.warn "${nameOf(id)}: can't send ${command}: ${atomicState.authError ?: 'no Google access token'}"
+        return atomicState.authError ? "fail" : "retry"
+    }
+    try {
+        httpPost([uri: SDM_BASE, path: "${enterprise()}/devices/${id}:executeCommand".toString(),
+                  timeout: HTTP_TIMEOUT, requestContentType: "application/json", contentType: "application/json",
+                  headers: [Authorization: "Bearer ${token}".toString()],
+                  body: JsonOutput.toJson([command: COMMAND + command, params: params])]) { }
+        atomicState.lastCommand = now()
+        logDebug "${nameOf(id)}: sent ${command} ${params}"
+        return "ok"
+    } catch (e) {
+        int code = httpStatus(e)
+        if (code == 401 && !retried) {
+            atomicState.googleTokenExpires = 0
+            return sendCommand(id, command, params, true)
+        }
+        log.warn "${nameOf(id)}: ${command} failed: ${errText(e)}"
+        return (code == 0 || code == 408 || code == 429 || code >= 500) ? "retry" : "fail"
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+private def htmlPage(int status, String title, String msg) {
+    return render(contentType: "text/html", status: status, data:
+        "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+        "<meta name='referrer' content='no-referrer'><title>${esc(title)}</title></head>" +
+        "<body style='font-family:sans-serif;padding:24px'><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>")
+}
+
+private int httpStatus(e) {
+    try { return (e.response?.status ?: 0) as int } catch (ignored) { return 0 }
+}
+
+private String errText(e) {
+    try {
+        def d = e.response?.data
+        def m = d?.error_description ?: (d?.error instanceof Map ? d.error.message : d?.error)
+        if (m) return "${e.response.status}: ${m}"
+    } catch (ignored) {}
+    return e.message ?: e.toString()
+}
+
+private void logDebug(msg) { if (settings.logEnable) log.debug msg }
+
+private String esc(s) {
+    if (s == null) return ""
+    return s.toString().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&#39;")
+}

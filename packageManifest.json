@@ -1,0 +1,30 @@
+{
+  "packageName": "Nest Thermostat Connect",
+  "author": "RDR",
+  "version": "1.0.0",
+  "minimumHEVersion": "2.3.0",
+  "dateReleased": "2026-12-28",
+  "documentationLink": "https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect#readme",
+  "communityLink": "https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/issues",
+  "releaseNotes": "1.0.0 - Initial release.",
+  "apps": [
+    {
+      "id": "d014949e-a244-48bf-8193-8ced7a27fdd4",
+      "name": "Nest Thermostat Connect",
+      "namespace": "rdrcode",
+      "location": "https://raw.githubusercontent.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/main/NestThermostat-App.groovy",
+      "required": true,
+      "oauth": true,
+      "primary": true
+    }
+  ],
+  "drivers": [
+    {
+      "id": "f1976c08-7c3b-4266-b513-680c93795ac8",
+      "name": "Nest Thermostat Connect Device",
+      "namespace": "rdrcode",
+      "location": "https://raw.githubusercontent.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/main/NestThermostat-Driver.groovy",
+      "required": true
+    }
+  ]
+}
