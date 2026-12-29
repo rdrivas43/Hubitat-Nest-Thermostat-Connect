@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.2.0 (app 1.2.0, driver 1.0.0). See [Changelog](#changelog).
+**Current version:** 1.2.1 (app 1.2.1, driver 1.0.1). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -121,12 +121,20 @@ Example: `%thermostat% at %hub% has been offline %duration%. It was %temp%, set 
 | No thermostats found | Re-authorize and switch the thermostats on; check they are in the Google Home app under this account |
 | Device not created | Install the driver, then open the app and tap Done |
 
+## Security
+
+- Your Google and Twilio secrets are stored on your hub, not in this code. Hubitat doesn't encrypt them, so protect the hub with a login and keep hub backups private.
+- Use a Twilio API Key rather than your Auth Token. You can delete a key without affecting anything else.
+- The only page this app exposes is the Google sign-in return address. It needs a one-time code that works once and expires after an hour.
+- Removing the app doesn't cancel its access at Google, because that would also sign out other apps on the same Google project. To cancel it, go to <https://myaccount.google.com/connections>.
+
 ## License
 
 GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.2.1** (2026-12-28) - App 1.2.1, driver 1.0.1. Fixes regular updates being cancelled by one-off ones, temperatures ignored while a mode change was being retried, and repeated events for unchanged numbers. Fewer hub database writes, updates spaced under Google's limit, sign-in links expire after an hour.
 - **1.2.0** (2026-12-28) - App 1.2.0: choose which texts are sent, custom wording, wait time, reminders, maximum per hour or day, quiet hours. Removed Hubitat notification devices. Driver unchanged.
 - **1.1.0** (2026-12-28) - App 1.1.0: alerts by text message through Twilio, with a test button. Driver unchanged.
 - **1.0.0** (2026-12-28) - Initial release: app 1.0.0, driver 1.0.0

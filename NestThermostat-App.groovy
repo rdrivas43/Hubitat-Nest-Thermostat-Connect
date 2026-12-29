@@ -3,8 +3,13 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.2.0
+ *  Version: 1.2.1
  *  Changelog:
+ *    1.2.1 (2026-12-28) - Fix: one-off updates could cancel the regular ones, because both used the same
+ *                         timer name. Fix: a temperature sent while a mode change is being retried now
+ *                         waits for it. Fix: retries are dropped for thermostats removed from this hub.
+ *                         Runs one job at a time; fewer hub database writes; updates are spaced to stay
+ *                         under Google's limit; sign-in links expire after an hour. Use with driver 1.0.1.
  *    1.2.0 (2026-12-28) - Choose which texts are sent, write your own wording with placeholders, wait before
  *                         alerting, reminders, maximum per hour or day, quiet hours. Removed Hubitat
  *                         notification devices: alerts go out by text only. Driver unchanged (1.0.0).
@@ -31,7 +36,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.2.0"
+@Field static final String APP_VERSION  = "1.2.1"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -76,6 +81,7 @@ definition(
     iconX2Url: "",
     oauth: true,
     singleInstance: true,
+    singleThreaded: true,     // updates, commands and alerts share saved data
     importUrl: "https://raw.githubusercontent.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/main/NestThermostat-App.groovy"
 )
 
@@ -248,8 +254,13 @@ def initialize() {
     setChildStatus(atomicState.authError ? "re-authorization needed" : (atomicState.refreshToken ? "ok" : "not connected"))
     startPolling()
     app.removeSetting("notifyDevices")   // used up to 1.1.0
-    // Forget problems of thermostats that are no longer on this hub
+    // Forget thermostats that are no longer on this hub, and numbers that are no longer texted
     atomicState.problems = (atomicState.problems ?: [:]).findAll { k, p -> !p.id || ids().contains(p.id) }
+    atomicState.snaps = (atomicState.snaps ?: [:]).findAll { k, v -> ids().contains(k) }
+    atomicState.latest = (atomicState.latest ?: [:]).findAll { k, v -> ids().contains(k.tokenize(":")[0]) }
+    atomicState.smsResults = (atomicState.smsResults ?: [:]).findAll { k, v -> recipients().contains(k) }
+    atomicState.modeRetry = [:]
+    runIn(1, "sendPendingTemps")   // in case saving the page cancelled the timer for one
     runIn(3, "checkProblems")
     if (settings.logEnable) runIn(1800, "logsOff")
 }
@@ -259,7 +270,7 @@ private void startPolling() {
     // Random second, so two hubs on one Google account don't ask at the same moment
     int sec = new Random().nextInt(50) + 5
     String every = settings.pollMinutes ?: "1"
-    schedule(every == "1" ? "${sec} * * * * ?" : "${sec} 0/${every} * * * ?", "pollGoogle")
+    schedule(every == "1" ? "${sec} * * * * ?" : "${sec} 0/${every} * * * ?", "regularPoll")
     runIn(2, "pollGoogle")
 }
 
@@ -306,7 +317,10 @@ private String enc(String s) { return URLEncoder.encode(s, "UTF-8") }
 private String authUrl() {
     // One-time code so the callback only accepts sign-ins started here. Kept short because
     // Hubitat's cloud relay rejects long callback URLs.
-    if (!atomicState.oauthNonce) atomicState.oauthNonce = UUID.randomUUID().toString().replace("-", "").take(16)
+    if (!nonceValid()) {
+        atomicState.oauthNonce = UUID.randomUUID().toString().replace("-", "").take(16)
+        atomicState.oauthNonceAt = now()
+    }
     String st = "${getHubUID()}/apps/${app.id}/handleAuth?access_token=${state.accessToken}&nonce=${atomicState.oauthNonce}"
     return "https://nestservices.google.com/partnerconnections/${enc(settings.projectId.trim())}/auth" +
            "?redirect_uri=${enc(REDIRECT)}" +
@@ -317,10 +331,14 @@ private String authUrl() {
            "&state=${enc(st)}"
 }
 
+private boolean nonceValid() {
+    return atomicState.oauthNonce && now() - ((atomicState.oauthNonceAt ?: 0) as long) < 3600000L
+}
+
 def handleAuth() {
-    if (!atomicState.oauthNonce || params.nonce != atomicState.oauthNonce) {
-        log.warn "Rejected a Google sign-in callback with a missing or used code"
-        return htmlPage(403, "Authorization failed", "This sign-in link is invalid or was already used. Start again from the Hubitat app.")
+    if (!nonceValid() || params.nonce != atomicState.oauthNonce) {
+        log.warn "Rejected a Google sign-in callback with a missing, used or expired code"
+        return htmlPage(403, "Authorization failed", "This sign-in link is invalid, expired or was already used. Reopen the app page in Hubitat and start again.")
     }
     atomicState.oauthNonce = null
     if (!params.code) {
@@ -333,7 +351,6 @@ def handleAuth() {
         return htmlPage(500, "Authorization failed", errText(e))
     }
     discoverThermostats()   // Google needs one device list call to finish the authorization
-    unschedule("pollGoogle")
     startPolling()
     return htmlPage(200, "Connected", "${APP_NAME} is connected to Google. Close this window and go back to the app in Hubitat.")
 }
@@ -408,7 +425,7 @@ def discoverThermostats() {
         Map homes = [:]
         try {
             sdmGet("/structures")?.structures?.each { s ->
-                homes[lastPart(s.name)] = s.traits?.get("sdm.structures.traits.Info")?.customName
+                homes[lastPart(s.name)] = plain(s.traits?.get("sdm.structures.traits.Info")?.customName)
             }
         } catch (e) { logDebug "Couldn't read home names: ${errText(e)}" }
 
@@ -416,6 +433,7 @@ def discoverThermostats() {
         devices.each { dev ->
             def room = dev.parentRelations ? dev.parentRelations[0] : null
             String label = dev.traits?.get(TRAIT + "Info")?.customName ?: room?.displayName ?: "Nest"
+            label = plain(label)
             if (!label.toLowerCase().contains("thermostat")) label += " Thermostat"
             List parts = (room?.parent ?: "").toString().tokenize("/")
             int i = parts.indexOf("structures")
@@ -437,14 +455,20 @@ def discoverThermostats() {
     }
 }
 
-// Called by the device's Refresh. Spaced out to stay inside Google's list limit.
-def requestPoll() {
-    long since = now() - ((atomicState.lastPoll ?: 0) as long)
-    runIn(since > 20000L ? 1 : 20, "pollGoogle")
+// Called by the device's Refresh
+def requestPoll() { pollSoon(1) }
+
+// An extra update, at least 20 seconds after the last one to stay inside Google's list limit
+private void pollSoon(int seconds) {
+    long since = (now() - ((atomicState.lastPoll ?: 0) as long)).intdiv(1000L)
+    runIn(Math.max(seconds, Math.min(20, 20 - since) as int), "pollGoogle")
 }
 
+// Its own name on purpose: runIn("pollGoogle") cancels every timer with the same handler name
+def regularPoll() { pollGoogle() }
+
 def pollGoogle() {
-    if (!atomicState.refreshToken || !settings.selected) return
+    if (!atomicState.refreshToken || !ids()) return
     atomicState.lastPoll = now()
     String token = googleToken()
     if (!token) {
@@ -467,7 +491,7 @@ def handlePoll(resp, data) {
     // A command went out while this was in flight, so the answer may be out of date
     if (((atomicState.lastCommand ?: 0) as long) >= (data.started as long)) {
         logDebug "Skipped an update that started before the last command"
-        runIn(6, "pollGoogle")
+        pollSoon(6)
         return
     }
     if (((atomicState.pollFails ?: 0) as int) >= FAILS_TO_ALERT) {
@@ -475,7 +499,7 @@ def handlePoll(resp, data) {
         log.info "${APP_NAME}: Google can be reached again"
         problemOver("google")
     }
-    atomicState.pollFails = 0
+    if (atomicState.pollFails) atomicState.pollFails = 0
 
     List devices
     try {
@@ -484,9 +508,9 @@ def handlePoll(resp, data) {
         pollFailed("unreadable answer: ${e.message}")
         return
     }
-    List ids = saveSnapshots(devices)
-    settings.selected.each { id ->
-        if (ids.contains(id)) publish(id as String)
+    List found = saveSnapshots(devices.findAll { ids().contains(lastPart(it.name)) })
+    ids().each { id ->
+        if (found.contains(id)) publish(id as String)
         else setHealth(id as String, false, "is no longer in Google's device list. Re-authorize and switch it on")
     }
 }
@@ -501,7 +525,7 @@ private void pollFailed(String why) {
     }
 }
 
-private boolean isThermostat(dev) { return dev?.type == "sdm.devices.types.THERMOSTAT" }
+private boolean isThermostat(dev) { return dev?.name && dev.type == "sdm.devices.types.THERMOSTAT" }
 private String lastPart(name) { return name.toString().tokenize("/").last() }
 
 /* ------------------------------------------------------------------ */
@@ -531,15 +555,15 @@ Map parseThermostat(dev) {
 }
 
 private List saveSnapshots(List devices) {
-    Map snaps = atomicState.snaps ?: [:]
-    List ids = devices.collect { dev ->
-        String id = lastPart(dev.name)
-        snaps[id] = parseThermostat(dev)
-        return id
-    }
-    atomicState.snaps = snaps
-    return ids
+    Map old = atomicState.snaps ?: [:]
+    Map fresh = devices.collectEntries { [(lastPart(it.name)): parseThermostat(it)] }
+    // Most updates change nothing, so skip the database write. Compared as text because the
+    // database can return numbers as another type and keys in another order.
+    if (fresh.any { k, v -> fingerprint(v) != fingerprint(old[k]) }) atomicState.snaps = old + fresh
+    return fresh.keySet() as List
 }
+
+private String fingerprint(m) { return m == null ? "" : (m as Map).sort { it.key }.toString() }
 
 private Map snapshot(String id) { return atomicState.snaps?.get(id) as Map }
 
@@ -577,7 +601,7 @@ List buildEvents(Map t) {
     ev << [name: "supportedThermostatModes", value: JsonOutput.toJson(t.modes.collect { hubMode(it) })]
     ev << [name: "supportedThermostatFanModes", value: JsonOutput.toJson(t.hasFan ? ["auto", "on"] : ["auto"])]
     ev << [name: "temperature", value: toHub(t.ambientC, 1), unit: unit]
-    ev << [name: "humidity", value: t.humidity, unit: "%"]
+    ev << [name: "humidity", value: t.humidity == null ? null : (t.humidity as BigDecimal).setScale(0, BigDecimal.ROUND_HALF_UP), unit: "%"]
     ev << [name: "thermostatMode", value: hubMode(t.mode)]
     ev << [name: "ecoMode", value: t.eco ? "on" : "off"]
     ev << [name: "ecoHeatingSetpoint", value: setpointToHub(t.ecoHeatC), unit: unit]
@@ -587,7 +611,7 @@ List buildEvents(Map t) {
     ev << [name: "thermostatSetpoint", value: setpointToHub(activeSetpoint(t, heatC, coolC, op)), unit: unit]
     ev << [name: "thermostatOperatingState", value: op]
     ev << [name: "thermostatFanMode", value: t.fanOn ? "on" : "auto"]
-    ev << [name: "fanTimerEnds", value: t.fanEnds ?: "not running"]
+    ev << [name: "fanTimerEnds", value: t.fanEnds ?: (t.fanOn ? "running" : "not running")]
     return ev.findAll { it.value != null }
 }
 
@@ -681,6 +705,7 @@ private void startAction(String id, String kind, Map want) {
 
 def runAction(Map a) {
     String id = a.id
+    if (!ids().contains(id)) return   // removed from this hub since
     if ((atomicState.latest?.get("${id}:${a.kind}".toString()) ?: 0) as long != a.seq as long) return   // replaced
     String result
     if (!snapshot(id)) result = fetchOne(id) ? "ok" : "retry"
@@ -689,15 +714,21 @@ def runAction(Map a) {
         else if (a.kind == "fan") result = doFan(id, a.want.minutes as int)
         else result = doTemps(id, a.want as Map)
     }
+    boolean again = result == "retry" && (a.attempt as int) < MAX_ATTEMPTS
+    if (a.kind == "mode" && (again || atomicState.modeRetry?.get(id))) {
+        Map waiting = atomicState.modeRetry ?: [:]
+        if (again) waiting[id] = now() else waiting.remove(id)
+        atomicState.modeRetry = waiting
+    }
     if (result == "retry") {
-        if ((a.attempt as int) < MAX_ATTEMPTS) {
+        if (again) {
             log.warn "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
             runIn(RETRY_SECONDS, "runAction", [data: a + [attempt: (a.attempt as int) + 1], overwrite: false])
         } else {
             problem("command:${id}:${a.kind}".toString(), [type: "command", id: id, reason: a.kind == "temps" ? "temperature" : a.kind])
         }
     }
-    runIn(6, "pollGoogle")
+    pollSoon(6)
 }
 
 private String doMode(String id, Map want) {
@@ -733,6 +764,8 @@ private String doFan(String id, int minutes) {
 }
 
 private String doTemps(String id, Map want) {
+    // The mode change that belongs with this temperature hasn't got through yet, so wait for it
+    if (now() - ((atomicState.modeRetry?.get(id) ?: 0) as long) < (RETRY_SECONDS + 30) * 1000L) return "retry"
     Map t = snapshot(id)
     if (t.eco) {
         if (!settings.exitEco) {
@@ -1114,6 +1147,9 @@ private String errText(e) {
 }
 
 private void logDebug(msg) { if (settings.logEnable) log.debug msg }
+
+// Names from Google are used in device labels and lists, where HTML has no business
+private String plain(s) { return s == null ? null : s.toString().replaceAll(/[<>"&]/, "").trim() }
 
 private String esc(s) {
     if (s == null) return ""
