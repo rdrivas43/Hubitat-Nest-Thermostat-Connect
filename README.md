@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.0.0 (app 1.0.0, driver 1.0.0). See [Changelog](#changelog).
+**Current version:** 1.1.0 (app 1.1.0, driver 1.0.0). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -51,6 +51,28 @@ For a second hub, repeat the install there with the same three Google values and
 | Fan | `fanOn`, `fanAuto`, `runFan(minutes)` | `thermostatFanMode`, `fanTimerEnds` |
 | Status | `refresh` | `thermostatOperatingState`, `humidity`, `healthStatus`, `status` |
 
+## Alerts
+
+In section 5 of the app you can send alerts to Hubitat notification devices, by text message through [Twilio](https://www.twilio.com), or both. Alerts go out when a thermostat goes offline or comes back, when Google sign-in stops working, when Google can't be reached, and when a change from Hubitat couldn't be sent after several tries.
+
+For text messages, turn on **Send text messages with Twilio** and enter:
+
+| Setting | Value |
+|---|---|
+| Account SID | Starts with `AC`, from the Twilio Console |
+| API Key SID | Starts with `SK`. Recommended; leave it blank to use the Auth Token instead |
+| API Key Secret | The key's secret, or your Auth Token if you left the API Key SID blank |
+| From | Your Twilio number (`+16175551234`) or a Messaging Service SID (`MG...`) |
+| Send to | One or more numbers, separated by commas |
+
+Then tap **Send a test alert** and reopen the page after a minute to see whether it was delivered.
+
+- Texts start with the hub's name, so you can tell which home they're from.
+- Texts stop after 10 alerts in an hour, so a thermostat that keeps dropping out doesn't run up your bill. Hubitat notifications continue.
+- Failed texts are retried after 1, 5 and 15 minutes.
+- The hub needs internet and power to send anything, so an outage at the house can't be reported.
+- These are not low-temperature alerts.
+
 ## Good to know
 
 - **Updates:** changes made at the thermostat or in Google Home show up within about a minute. Changes made from Hubitat show right away.
@@ -76,6 +98,7 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.1.0** (2026-12-28) - App 1.1.0: alerts by text message through Twilio, with a test button. Driver unchanged.
 - **1.0.0** (2026-12-28) - Initial release: app 1.0.0, driver 1.0.0
 
 The installed version is shown at the bottom of the app page, and as `driverVersion` under Data on each thermostat's device page.

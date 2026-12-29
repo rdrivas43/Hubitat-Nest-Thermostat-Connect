@@ -3,8 +3,10 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.0.0
+ *  Version: 1.1.0
  *  Changelog:
+ *    1.1.0 (2026-12-28) - Alerts by text message through Twilio, with retries, a delivery check, a test
+ *                         button and a limit of 10 alerts an hour. Driver unchanged (1.0.0).
  *    1.0.0 (2026-12-28) - Initial release: Google sign-in, thermostat discovery, mode, setpoints,
  *                         Eco, fan timer, humidity, HVAC state, offline / sign-in alerts.
  *
@@ -22,10 +24,11 @@
  */
 
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.0.0"
+@Field static final String APP_VERSION  = "1.1.0"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -40,6 +43,8 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final int RETRY_SECONDS   = 65      // just over Google's one-minute window
 @Field static final int MAX_ATTEMPTS    = 4
 @Field static final int FAILS_TO_ALERT  = 5       // failed updates in a row
+@Field static final int MAX_ALERTS_PER_HOUR = 10  // by text
+@Field static final List SMS_RETRY      = [60, 300, 900]  // seconds before each retry of a failed text
 @Field static final BigDecimal MIN_C    = 9.0     // Nest's range: 9-32 C / 50-90 F
 @Field static final BigDecimal MAX_C    = 32.23
 // Setpoint changes waiting to be sent, so dragging a slider sends one command
@@ -134,9 +139,30 @@ def mainPage() {
                       options: ["1": "1 minute", "5": "5 minutes", "10": "10 minutes"], defaultValue: "1", required: true
                 input "exitEco", "bool", defaultValue: false,
                       title: "Turn Eco off when Hubitat changes a temperature (otherwise the change is ignored during Eco)"
-                input "notifyDevices", "capability.notification", multiple: true, required: false,
-                      title: "Notify when a thermostat goes offline or Google sign-in stops working"
                 input "logEnable", "bool", title: "Debug logging (turns off after 30 minutes)", defaultValue: false
+            }
+        }
+
+        section("5. Alerts") {
+            paragraph "<small>Sent when a thermostat goes offline or comes back, Google sign-in stops working, " +
+                      "Google can't be reached, or a change from Hubitat couldn't be sent.</small>"
+            input "notifyDevices", "capability.notification", multiple: true, required: false, submitOnChange: true,
+                  title: "Hubitat notification devices"
+            input "twilioEnabled", "bool", title: "Send text messages with Twilio", defaultValue: false, submitOnChange: true
+            if (settings.twilioEnabled) {
+                input "twilioSid", "text", title: "Account SID (starts with AC)", required: true, submitOnChange: true
+                input "twilioKeySid", "text", title: "API Key SID (starts with SK). Recommended; leave blank to use the Auth Token", required: false, submitOnChange: true
+                input "twilioToken", "password", title: "API Key Secret (or Auth Token if there's no API Key)", required: true, submitOnChange: true
+                input "twilioFrom", "text", title: "From: Twilio number (+16175551234) or Messaging Service SID (MG...)", required: true, submitOnChange: true
+                input "twilioTo", "text", title: "Send to (+16175551234, separate several with commas)", required: true, submitOnChange: true
+                twilioProblems().each { paragraph "<span style='color:red'>Check: ${esc(it)}</span>" }
+            }
+            if (settings.notifyDevices || settings.twilioEnabled) input "testAlert", "button", title: "Send a test alert"
+            if (settings.twilioEnabled) {
+                recipients().each { to ->
+                    String r = atomicState.smsResults?.get(to)
+                    if (r) paragraph "<small>Last text to ${esc(mask(to))}: ${esc(r)}</small>"
+                }
             }
         }
 
@@ -153,6 +179,7 @@ private String summary(Map t) {
 
 def appButtonHandler(btn) {
     if (btn == "discover") discoverThermostats()
+    if (btn == "testAlert") alert("Test alert from ${APP_NAME}.")
 }
 
 /* ------------------------------------------------------------------ */
@@ -224,7 +251,14 @@ private void setChildStatus(String v) {
 
 private void alert(String msg) {
     log.warn "${APP_NAME}: ${msg}"
-    settings.notifyDevices?.each { it.deviceNotification(msg) }
+    pushAll(msg)
+    if (settings.twilioEnabled) sendTexts(msg)
+}
+
+private void pushAll(String msg) {
+    settings.notifyDevices?.each { d ->
+        try { d.deviceNotification(msg) } catch (e) { log.warn "${APP_NAME}: notification to ${d.displayName} failed: ${e.message}" }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -759,6 +793,127 @@ private String sendCommand(String id, String command, Map params, boolean retrie
         return (code == 0 || code == 408 || code == 429 || code >= 500) ? "retry" : "fail"
     }
 }
+
+/* ------------------------------------------------------------------ */
+/*  Text messages (Twilio)                                             */
+/* ------------------------------------------------------------------ */
+
+private List recipients() { return (settings.twilioTo ?: "").split(",").collect { it.replaceAll(/[\s().-]/, "") }.findAll { it }.unique() }
+
+private List twilioProblems() {
+    List p = []
+    String sid = settings.twilioSid?.trim() ?: ""
+    String key = settings.twilioKeySid?.trim() ?: ""
+    String from = settings.twilioFrom?.trim() ?: ""
+    if (!sid.startsWith("AC")) p << "Account SID should start with AC"
+    if (key && !key.startsWith("SK")) p << "API Key SID should start with SK"
+    if (!settings.twilioToken) p << "API Key Secret or Auth Token is missing"
+    if (!(from ==~ /\+\d{8,15}/ || from.startsWith("MG"))) p << "From should look like +16175551234, or start with MG"
+    if (!recipients()) p << "add at least one number to text"
+    recipients().findAll { !(it ==~ /\+\d{8,15}/) }.each { p << "${it} should look like +16175551234".toString() }
+    return p
+}
+
+private void sendTexts(String msg) {
+    List problems = twilioProblems()
+    if (problems) {
+        log.warn "${APP_NAME}: text not sent: ${problems.join('; ')}"
+        return
+    }
+    // A thermostat that keeps dropping on and off mustn't run up the Twilio bill
+    List sent = (atomicState.smsTimes ?: []).findAll { (it as long) > now() - 3600000L }
+    if (sent.size() >= MAX_ALERTS_PER_HOUR) {
+        log.warn "${APP_NAME}: text not sent, already sent ${MAX_ALERTS_PER_HOUR} alerts in the last hour: ${msg}"
+        return
+    }
+    atomicState.smsTimes = sent + [now()]
+    String text = "[${location.name}] ${msg}".toString()
+    if (text.length() > 1500) text = text.substring(0, 1497) + "..."
+    recipients().each { postText([to: it, msg: text, tries: 0]) }
+}
+
+private Map twilioRequest(String path) {
+    String sid = settings.twilioSid.trim()
+    String user = settings.twilioKeySid?.trim() ?: sid
+    String auth = "${user}:${settings.twilioToken.trim()}".toString().bytes.encodeBase64().toString()
+    return [uri: "https://api.twilio.com/2010-04-01/Accounts/${sid}/${path}".toString(),
+            headers: [Authorization: "Basic ${auth}".toString()], contentType: "application/json", timeout: HTTP_TIMEOUT]
+}
+
+// job: to, msg, tries (retries used so far)
+private void postText(Map job) {
+    String from = settings.twilioFrom.trim()
+    Map req = twilioRequest("Messages.json")
+    req.requestContentType = "application/x-www-form-urlencoded"
+    req.body = "To=${enc(job.to)}&${from.startsWith('MG') ? 'MessagingServiceSid' : 'From'}=${enc(from)}&Body=${enc(job.msg)}".toString()
+    asynchttpPost("twilioResponse", req, job)
+}
+
+def retryText(Map job) {
+    if (settings.twilioEnabled && !twilioProblems() && recipients().contains(job.to)) postText(job)
+}
+
+def twilioResponse(resp, data) {
+    int code = (resp.status ?: 0) as int
+    if (code == 200 || code == 201) {
+        textResult(data.to, "accepted by Twilio, checking delivery")
+        String sid = null
+        try { sid = resp.getJson()?.sid } catch (ignored) {}
+        if (sid) runIn(20, "checkText", [data: [to: data.to, msg: data.msg, sid: sid, checks: 1], overwrite: false])
+        return
+    }
+    String why = "HTTP ${code}"
+    try {
+        def body = new JsonSlurper().parseText(resp.getErrorData())
+        if (body?.message) why = "${body.message} (Twilio error ${body.code})"
+    } catch (ignored) {}
+    why = maskNumbers(why)
+    int tries = (data.tries ?: 0) as int
+    // 408 is also what a hub without internet gets
+    if ((code == 0 || code == 408 || code == 429 || code >= 500) && tries < SMS_RETRY.size()) {
+        log.warn "${APP_NAME}: text to ${mask(data.to)} failed, will retry: ${why}"
+        textResult(data.to, "failed, retrying: ${why}")
+        runIn(SMS_RETRY[tries] as int, "retryText", [data: [to: data.to, msg: data.msg, tries: tries + 1], overwrite: false])
+    } else {
+        textFailed(data, why)
+    }
+}
+
+// Accepted isn't delivered: a carrier can still block the text, so ask Twilio what happened
+def checkText(Map job) {
+    if (settings.twilioEnabled && !twilioProblems()) asynchttpGet("textStatus", twilioRequest("Messages/${job.sid}.json"), job)
+}
+
+def textStatus(resp, data) {
+    Map m = [:]
+    if (resp.status == 200) try { m = (resp.getJson() ?: [:]) as Map } catch (ignored) {}
+    if (m.status == "delivered") {
+        textResult(data.to, "delivered")
+    } else if (m.status in ["failed", "undelivered"]) {
+        String hint = m.error_code?.toString() == "30034" ? ": this Twilio number isn't registered for US texting (A2P 10DLC)" : ""
+        textFailed(data, "${m.status}, Twilio error ${m.error_code ?: 'unknown'}${hint}")
+    } else if ((data.checks as int) < 3) {
+        runIn(60, "checkText", [data: [to: data.to, msg: data.msg, sid: data.sid, checks: (data.checks as int) + 1], overwrite: false])
+    } else {
+        textResult(data.to, "accepted by Twilio, delivery not confirmed")
+    }
+}
+
+// Never sends another text, only Hubitat notifications
+private void textFailed(data, String why) {
+    textResult(data.to, "FAILED: ${why}")
+    log.error "${APP_NAME}: text to ${mask(data.to)} failed: ${why}"
+    pushAll("Text to ${mask(data.to)} failed (${why}). Message: ${data.msg}")
+}
+
+private void textResult(String to, String result) {
+    Map r = atomicState.smsResults ?: [:]
+    r[to] = "${result} (${new Date().format('MMM d h:mm a', location.timeZone)})".toString()
+    atomicState.smsResults = r
+}
+
+private String mask(to) { return "***" + (to.toString().length() > 4 ? to.toString()[-4..-1] : "") }
+private String maskNumbers(String s) { return s.replaceAll(/\+\d{4,11}(\d{4})/, '***$1') }
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
