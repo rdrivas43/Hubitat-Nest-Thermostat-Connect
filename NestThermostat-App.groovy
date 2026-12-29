@@ -3,8 +3,11 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.1.0
+ *  Version: 1.2.0
  *  Changelog:
+ *    1.2.0 (2026-12-28) - Choose which texts are sent, write your own wording with placeholders, wait before
+ *                         alerting, reminders, maximum per hour or day, quiet hours. Removed Hubitat
+ *                         notification devices: alerts go out by text only. Driver unchanged (1.0.0).
  *    1.1.0 (2026-12-28) - Alerts by text message through Twilio, with retries, a delivery check, a test
  *                         button and a limit of 10 alerts an hour. Driver unchanged (1.0.0).
  *    1.0.0 (2026-12-28) - Initial release: Google sign-in, thermostat discovery, mode, setpoints,
@@ -28,7 +31,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.1.0"
+@Field static final String APP_VERSION  = "1.2.0"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -43,10 +46,23 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final int RETRY_SECONDS   = 65      // just over Google's one-minute window
 @Field static final int MAX_ATTEMPTS    = 4
 @Field static final int FAILS_TO_ALERT  = 5       // failed updates in a row
-@Field static final int MAX_ALERTS_PER_HOUR = 10  // by text
 @Field static final List SMS_RETRY      = [60, 300, 900]  // seconds before each retry of a failed text
 @Field static final BigDecimal MIN_C    = 9.0     // Nest's range: 9-32 C / 50-90 F
 @Field static final BigDecimal MAX_C    = 32.23
+@Field static final Map TEXT_TYPES = [
+    offline  : "Thermostat goes offline",
+    online   : "Thermostat is back online",
+    signin   : "Google sign-in stops working",
+    google   : "Google can't be reached",
+    recovered: "Google is working again",
+    command  : "A change from Hubitat couldn't be sent"]
+@Field static final Map TEXT_DEFAULTS = [
+    offline  : "%hub%: %thermostat% %reason%. Last temperature %temp%.",
+    online   : "%hub%: %thermostat% is back online.",
+    signin   : "%hub%: Google sign-in for the Nest thermostats has expired. Open Nest Thermostat Connect in Hubitat and tap Re-authorize.",
+    google   : "%hub%: Hubitat can't reach the Nest thermostats through Google. They keep running on their own.",
+    recovered: "%hub%: The Nest thermostats are connected to Google again.",
+    command  : "%hub%: The %reason% change for %thermostat% could not be sent."]
 // Setpoint changes waiting to be sent, so dragging a slider sends one command
 @Field static ConcurrentHashMap<String, BigDecimal> pendingTemps = new ConcurrentHashMap<>()
 
@@ -143,12 +159,8 @@ def mainPage() {
             }
         }
 
-        section("5. Alerts") {
-            paragraph "<small>Sent when a thermostat goes offline or comes back, Google sign-in stops working, " +
-                      "Google can't be reached, or a change from Hubitat couldn't be sent.</small>"
-            input "notifyDevices", "capability.notification", multiple: true, required: false, submitOnChange: true,
-                  title: "Hubitat notification devices"
-            input "twilioEnabled", "bool", title: "Send text messages with Twilio", defaultValue: false, submitOnChange: true
+        section("5. Text alerts") {
+            input "twilioEnabled", "bool", title: "Send text alerts with Twilio", defaultValue: false, submitOnChange: true
             if (settings.twilioEnabled) {
                 input "twilioSid", "text", title: "Account SID (starts with AC)", required: true, submitOnChange: true
                 input "twilioKeySid", "text", title: "API Key SID (starts with SK). Recommended; leave blank to use the Auth Token", required: false, submitOnChange: true
@@ -156,12 +168,39 @@ def mainPage() {
                 input "twilioFrom", "text", title: "From: Twilio number (+16175551234) or Messaging Service SID (MG...)", required: true, submitOnChange: true
                 input "twilioTo", "text", title: "Send to (+16175551234, separate several with commas)", required: true, submitOnChange: true
                 twilioProblems().each { paragraph "<span style='color:red'>Check: ${esc(it)}</span>" }
-            }
-            if (settings.notifyDevices || settings.twilioEnabled) input "testAlert", "button", title: "Send a test alert"
-            if (settings.twilioEnabled) {
+                input "testAlert", "button", title: "Send a test text"
                 recipients().each { to ->
                     String r = atomicState.smsResults?.get(to)
                     if (r) paragraph "<small>Last text to ${esc(mask(to))}: ${esc(r)}</small>"
+                }
+            }
+        }
+        if (settings.twilioEnabled) {
+            section("6. When to text") {
+                input "textTypes", "enum", title: "Send a text when", options: TEXT_TYPES, multiple: true, required: true,
+                      defaultValue: TEXT_TYPES.keySet() as List, submitOnChange: true
+                input "waitMinutes", "number", title: "Wait this many minutes before texting about a problem (0 = right away)",
+                      description: "If it clears up in that time, no text is sent", defaultValue: 5, range: "0..1440"
+                input "remindMinutes", "enum", title: "While the problem lasts, remind me", defaultValue: "0",
+                      options: ["0": "Never, one text only", "15": "Every 15 minutes", "30": "Every 30 minutes", "60": "Every hour",
+                                "120": "Every 2 hours", "240": "Every 4 hours", "720": "Every 12 hours", "1440": "Every day"], submitOnChange: true
+                if ((settings.remindMinutes ?: "0") != "0") {
+                    input "maxReminders", "number", title: "Stop after this many reminders (0 = keep going)", defaultValue: 3, range: "0..100"
+                }
+                input "maxTexts", "number", title: "Maximum alerts", description: "Protects your Twilio bill", defaultValue: 10, range: "1..500", width: 6
+                input "maxPeriod", "enum", title: "per", options: ["hour": "hour", "day": "day"], defaultValue: "hour", width: 6
+                input "quietFrom", "time", title: "Quiet hours start (optional)", required: false, width: 6
+                input "quietTo", "time", title: "Quiet hours end", required: false, width: 6
+                paragraph "<small>Problems that are still there when quiet hours end are texted then.</small>"
+            }
+            section("7. What the texts say") {
+                paragraph "<small>Leave a box blank to use the standard wording. You can use: <b>%hub%</b>, <b>%thermostat%</b>, <b>%reason%</b>, " +
+                          "<b>%temp%</b>, <b>%humidity%</b>, <b>%mode%</b>, <b>%setpoint%</b> (last known readings), <b>%duration%</b> (how long it has lasted), " +
+                          "<b>%count%</b> (text number for this problem), <b>%time%</b>, <b>%date%</b>.</small>"
+                TEXT_TYPES.each { type, title ->
+                    if (!wantsText(type)) return
+                    input "text_${type}".toString(), "text", title: title, description: TEXT_DEFAULTS[type], required: false, submitOnChange: true
+                    paragraph "<small>Preview: ${esc(buildText(type, sampleProblem(type)))}</small>"
                 }
             }
         }
@@ -179,7 +218,11 @@ private String summary(Map t) {
 
 def appButtonHandler(btn) {
     if (btn == "discover") discoverThermostats()
-    if (btn == "testAlert") alert("Test alert from ${APP_NAME}.")
+    if (btn == "testAlert") {
+        List problems = twilioProblems()
+        if (problems) log.warn "${APP_NAME}: test text not sent: ${problems.join('; ')}"
+        else sendText("TEST - " + buildText("offline", sampleProblem("offline")))
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -204,6 +247,10 @@ def initialize() {
     syncChildDevices()
     setChildStatus(atomicState.authError ? "re-authorization needed" : (atomicState.refreshToken ? "ok" : "not connected"))
     startPolling()
+    app.removeSetting("notifyDevices")   // used up to 1.1.0
+    // Forget problems of thermostats that are no longer on this hub
+    atomicState.problems = (atomicState.problems ?: [:]).findAll { k, p -> !p.id || ids().contains(p.id) }
+    runIn(3, "checkProblems")
     if (settings.logEnable) runIn(1800, "logsOff")
 }
 
@@ -241,24 +288,13 @@ private void syncChildDevices() {
     }
 }
 
+private List ids() { return (settings.selected ?: []) as List }
 private String dni(String id) { return DNI_PREFIX + id }
 private String idOf(String dni) { return dni.substring(DNI_PREFIX.length()) }
 private String nameOf(String id) { return getChildDevice(dni(id))?.displayName ?: atomicState.known?.get(id) ?: "Nest thermostat" }
 
 private void setChildStatus(String v) {
     getChildDevices().each { it.applyEvents([[name: "status", value: v]]) }
-}
-
-private void alert(String msg) {
-    log.warn "${APP_NAME}: ${msg}"
-    pushAll(msg)
-    if (settings.twilioEnabled) sendTexts(msg)
-}
-
-private void pushAll(String msg) {
-    settings.notifyDevices?.each { d ->
-        try { d.deviceNotification(msg) } catch (e) { log.warn "${APP_NAME}: notification to ${d.displayName} failed: ${e.message}" }
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -317,6 +353,7 @@ private void postToken(Map extra) {
         atomicState.authError = null
         setChildStatus("ok")
         log.info "Google authorization restored"
+        problemOver("signin")
     }
 }
 
@@ -338,7 +375,7 @@ private String googleToken() {
                 if (!atomicState.authError) {
                     atomicState.authError = "Google sign-in has expired. Re-authorize in the Hubitat app. (${errText(e)})".toString()
                     setChildStatus("re-authorization needed")
-                    alert("Google sign-in for your Nest thermostats has expired. Open ${APP_NAME} in Hubitat and tap Re-authorize.")
+                    problem("signin", [type: "signin", reason: "Google sign-in has expired"])
                 }
             } else {
                 atomicState.nextTokenTry = now() + 20000L
@@ -435,7 +472,8 @@ def handlePoll(resp, data) {
     }
     if (((atomicState.pollFails ?: 0) as int) >= FAILS_TO_ALERT) {
         setChildStatus("ok")
-        alert("Nest thermostats are reachable through Google again.")
+        log.info "${APP_NAME}: Google can be reached again"
+        problemOver("google")
     }
     atomicState.pollFails = 0
 
@@ -459,7 +497,7 @@ private void pollFailed(String why) {
     log.warn "Couldn't get thermostat updates from Google (${n} in a row): ${why}"
     if (n == FAILS_TO_ALERT) {
         setChildStatus("Google unreachable")
-        alert("Hubitat can't reach your Nest thermostats through Google. The thermostats keep running on their own.")
+        problem("google", [type: "google", reason: "Google can't be reached"])
     }
 }
 
@@ -516,10 +554,9 @@ private void updateSnapshot(String id, Map changes) {
 private void setHealth(String id, boolean online, String why) {
     def d = getChildDevice(dni(id))
     if (!d) return
-    String before = d.currentValue("healthStatus")
     d.applyEvents([[name: "healthStatus", value: online ? "online" : "offline"]])
-    if (!online && before != "offline") alert("${d.displayName} ${why}.")
-    if (online && before == "offline") alert("${d.displayName} is back online.")
+    if (online) problemOver("offline:${id}".toString())
+    else problem("offline:${id}".toString(), [type: "offline", id: id, reason: why])
 }
 
 private void publish(String id) {
@@ -657,7 +694,7 @@ def runAction(Map a) {
             log.warn "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
             runIn(RETRY_SECONDS, "runAction", [data: a + [attempt: (a.attempt as int) + 1], overwrite: false])
         } else {
-            alert("${nameOf(id)}: a ${a.kind == 'temps' ? 'temperature' : a.kind} change could not be sent after ${MAX_ATTEMPTS} tries.")
+            problem("command:${id}:${a.kind}".toString(), [type: "command", id: id, reason: a.kind == "temps" ? "temperature" : a.kind])
         }
     }
     runIn(6, "pollGoogle")
@@ -795,6 +832,158 @@ private String sendCommand(String id, String command, Map params, boolean retrie
 }
 
 /* ------------------------------------------------------------------ */
+/*  Alerts                                                             */
+/*                                                                     */
+/*  Each problem is kept until it's over and its texts are sent:       */
+/*    type, id, reason, since, sent (texts so far), lastSent, over     */
+/* ------------------------------------------------------------------ */
+
+private void problem(String key, Map info) {
+    Map all = atomicState.problems ?: [:]
+    Map p = all[key]
+    if (p && !p.over) return   // already known
+    log.warn "${APP_NAME}: ${info.id ? nameOf(info.id) + ' ' : ''}${info.type == 'command' ? info.reason + ' change could not be sent' : info.reason}"
+    // Back again before the "it's over" text went out: carry on with the same problem
+    all[key] = p ? p + [over: false] : [since: now(), sent: 0, lastSent: 0, over: false] + info
+    atomicState.problems = all
+    runIn(1, "checkProblems")
+}
+
+private void problemOver(String key) {
+    Map all = atomicState.problems ?: [:]
+    Map p = all[key]
+    if (!p || p.over) return
+    if (p.id) log.info "${nameOf(p.id)} is back online"
+    all[key] = p + [over: true]
+    atomicState.problems = all
+    runIn(1, "checkProblems")
+}
+
+private boolean wantsText(String type) { return settings.textTypes == null || (settings.textTypes as List).contains(type) }
+
+// Sends whatever is due, then schedules itself for the next thing
+def checkProblems() {
+    List keys = ((atomicState.problems ?: [:]).keySet() as List)
+    if (!keys) return
+    List setup = settings.twilioEnabled ? twilioProblems() : []
+    if (setup) log.warn "${APP_NAME}: texts can't be sent: ${setup.join('; ')}"
+    boolean ready = settings.twilioEnabled && !setup
+    List waits = []
+    keys.each { String key ->
+        Map p = atomicState.problems[key]
+        if (!p) return
+        String type = p.over ? (p.type == "offline" ? "online" : "recovered") : p.type
+        // Over: only worth a text if we texted about the problem in the first place
+        if (p.over && (!ready || !p.sent || !wantsText(type))) { saveProblem(key, null); return }
+        if (!ready || !wantsText(type)) {
+            if (p.type == "command") saveProblem(key, null)
+            return
+        }
+        Long due = p.over ? 0L : dueAt(p)
+        if (due == null) return
+        if (due > now()) { waits << due - now(); return }
+        long blocked = blockedFor()
+        if (blocked > 0) {
+            logDebug "Text held back for ${(blocked / 60000L) as int} min (quiet hours or maximum reached): ${type}"
+            waits << blocked
+            return
+        }
+        Map q = p + [sent: (p.sent as int) + 1, lastSent: now()]
+        atomicState.smsTimes = recentTexts() + [now()]
+        sendText(buildText(type, q))
+        if (p.over || p.type == "command") { saveProblem(key, null); return }
+        saveProblem(key, q)
+        Long next = dueAt(q)
+        if (next != null) waits << next - now()
+    }
+    if (waits) runIn((Math.max(1000L, waits.min() as long) / 1000L) as int, "checkProblems")
+}
+
+// When the next text about this problem is due, or null if there won't be one
+private Long dueAt(Map p) {
+    if (!(p.sent as int)) {
+        return p.type == "command" ? 0L : (p.since as long) + ((settings.waitMinutes == null ? 5 : settings.waitMinutes) as long) * 60000L
+    }
+    long every = (settings.remindMinutes ?: "0") as long
+    int max = (settings.maxReminders == null ? 3 : settings.maxReminders) as int
+    if (every == 0L || (max > 0 && (p.sent as int) > max)) return null
+    return (p.lastSent as long) + every * 60000L
+}
+
+private void saveProblem(String key, Map p) {
+    Map all = atomicState.problems ?: [:]
+    if (p == null) all.remove(key) else all[key] = p
+    atomicState.problems = all
+}
+
+private long periodMs() { return settings.maxPeriod == "day" ? 86400000L : 3600000L }
+private List recentTexts() { return (atomicState.smsTimes ?: []).findAll { (it as long) > now() - periodMs() } }
+
+// Milliseconds until a text may go out: quiet hours, or the maximum per hour/day
+private long blockedFor() {
+    int quiet = quietMinutesLeft(new Date().format("HH:mm", location.timeZone))
+    if (quiet > 0) return quiet * 60000L
+    int max = (settings.maxTexts ?: 10) as int
+    List sent = recentTexts()
+    if (sent.size() < max) return 0L
+    return (sent[sent.size() - max] as long) + periodMs() - now() + 1000L
+}
+
+int quietMinutesLeft(String clock) {
+    if (!settings.quietFrom || !settings.quietTo) return 0
+    int from = minuteOfDay(settings.quietFrom), to = minuteOfDay(settings.quietTo), at = minuteOfDay(clock)
+    boolean quiet = from <= to ? (at >= from && at < to) : (at >= from || at < to)
+    return quiet ? (to - at + 1440) % 1440 : 0
+}
+
+// Takes "22:30" or the hub's "2026-12-28T22:30:00.000-0500"
+private int minuteOfDay(t) {
+    String s = t.toString()
+    if (s.contains("T")) s = s.substring(s.indexOf("T") + 1)
+    return (s.substring(0, 2) as int) * 60 + (s.substring(3, 5) as int)
+}
+
+private String buildText(String type, Map p) {
+    String text = settings["text_${type}".toString()]?.trim() ?: TEXT_DEFAULTS[type]
+    Map t = (p.id ? snapshot(p.id) : null) ?: [:]
+    String unit = " ${location.temperatureScale}"   // no degree sign: it makes texts cost more
+    String target = "unknown"
+    if (t) {
+        def h = setpointToHub(t.eco ? t.ecoHeatC : t.heatC), c = setpointToHub(t.eco ? t.ecoCoolC : t.coolC)
+        if (t.mode == "HEAT" && h != null) target = "${h}${unit}"
+        else if (t.mode == "COOL" && c != null) target = "${c}${unit}"
+        else if (t.mode == "HEATCOOL" && h != null && c != null) target = "${h}-${c}${unit}"
+        else if (t.mode == "OFF") target = "off"
+    }
+    Date d = new Date()
+    Map values = [hub       : location.name,
+                  thermostat: p.id ? nameOf(p.id) : "Nest thermostats",
+                  reason    : p.reason,
+                  temp      : t.ambientC != null ? "${toHub(t.ambientC, 1)}${unit}" : "unknown",
+                  humidity  : t.humidity != null ? "${t.humidity}%" : "unknown",
+                  mode      : t.mode ? hubMode(t.mode) + (t.eco ? " (Eco)" : "") : "unknown",
+                  setpoint  : target,
+                  duration  : durationText(now() - (p.since as long)),
+                  count     : p.sent,
+                  time      : d.format("h:mm a", location.timeZone),
+                  date      : d.format("MMM d", location.timeZone)]
+    values.each { k, v -> text = text.replace("%${k}%".toString(), v == null ? "" : v.toString()) }
+    return text
+}
+
+private String durationText(long ms) {
+    int m = (ms / 60000L) as int
+    if (m < 60) return "${m} min"
+    if (m < 1440) return "${m.intdiv(60)} hr ${m % 60} min"
+    return "${m.intdiv(1440)} days ${m.intdiv(60) % 24} hr"
+}
+
+private Map sampleProblem(String type) {
+    return [type: type, id: type in ["offline", "online", "command"] ? (ids() ? ids()[0] : null) : null, sent: 1, since: now() - 600000L,
+            reason: type == "command" ? "temperature" : (type == "offline" ? "is offline" : TEXT_TYPES[type])]
+}
+
+/* ------------------------------------------------------------------ */
 /*  Text messages (Twilio)                                             */
 /* ------------------------------------------------------------------ */
 
@@ -814,21 +1003,8 @@ private List twilioProblems() {
     return p
 }
 
-private void sendTexts(String msg) {
-    List problems = twilioProblems()
-    if (problems) {
-        log.warn "${APP_NAME}: text not sent: ${problems.join('; ')}"
-        return
-    }
-    // A thermostat that keeps dropping on and off mustn't run up the Twilio bill
-    List sent = (atomicState.smsTimes ?: []).findAll { (it as long) > now() - 3600000L }
-    if (sent.size() >= MAX_ALERTS_PER_HOUR) {
-        log.warn "${APP_NAME}: text not sent, already sent ${MAX_ALERTS_PER_HOUR} alerts in the last hour: ${msg}"
-        return
-    }
-    atomicState.smsTimes = sent + [now()]
-    String text = "[${location.name}] ${msg}".toString()
-    if (text.length() > 1500) text = text.substring(0, 1497) + "..."
+private void sendText(String msg) {
+    String text = msg.length() > 1500 ? msg.substring(0, 1497) + "..." : msg
     recipients().each { postText([to: it, msg: text, tries: 0]) }
 }
 
@@ -899,11 +1075,9 @@ def textStatus(resp, data) {
     }
 }
 
-// Never sends another text, only Hubitat notifications
 private void textFailed(data, String why) {
     textResult(data.to, "FAILED: ${why}")
     log.error "${APP_NAME}: text to ${mask(data.to)} failed: ${why}"
-    pushAll("Text to ${mask(data.to)} failed (${why}). Message: ${data.msg}")
 }
 
 private void textResult(String to, String result) {

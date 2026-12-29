@@ -1,12 +1,12 @@
 {
   "packageName": "Nest Thermostat Connect",
   "author": "RDR",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minimumHEVersion": "2.3.0",
   "dateReleased": "2026-12-28",
   "documentationLink": "https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect#readme",
   "communityLink": "https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect/issues",
-  "releaseNotes": "1.1.0 - Alerts by text message through Twilio, with a test button. 1.0.0 - Initial release.",
+  "releaseNotes": "1.2.0 - Custom wording, frequency, reminders and quiet hours for text alerts. Hubitat notification devices removed. 1.1.0 - Alerts by text message through Twilio, with a test button. 1.0.0 - Initial release.",
   "apps": [
     {
       "id": "d014949e-a244-48bf-8193-8ced7a27fdd4",

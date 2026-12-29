@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.1.0 (app 1.1.0, driver 1.0.0). See [Changelog](#changelog).
+**Current version:** 1.2.0 (app 1.2.0, driver 1.0.0). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -51,11 +51,11 @@ For a second hub, repeat the install there with the same three Google values and
 | Fan | `fanOn`, `fanAuto`, `runFan(minutes)` | `thermostatFanMode`, `fanTimerEnds` |
 | Status | `refresh` | `thermostatOperatingState`, `humidity`, `healthStatus`, `status` |
 
-## Alerts
+## Text alerts
 
-In section 5 of the app you can send alerts to Hubitat notification devices, by text message through [Twilio](https://www.twilio.com), or both. Alerts go out when a thermostat goes offline or comes back, when Google sign-in stops working, when Google can't be reached, and when a change from Hubitat couldn't be sent after several tries.
+The app can text you through [Twilio](https://www.twilio.com) when something goes wrong.
 
-For text messages, turn on **Send text messages with Twilio** and enter:
+In section 5, turn on **Send text alerts with Twilio** and enter:
 
 | Setting | Value |
 |---|---|
@@ -65,10 +65,39 @@ For text messages, turn on **Send text messages with Twilio** and enter:
 | From | Your Twilio number (`+16175551234`) or a Messaging Service SID (`MG...`) |
 | Send to | One or more numbers, separated by commas |
 
-Then tap **Send a test alert** and reopen the page after a minute to see whether it was delivered.
+Then tap **Send a test text** and reopen the page after a minute to see whether it was delivered. The test ignores quiet hours and the maximum.
 
-- Texts start with the hub's name, so you can tell which home they're from.
-- Texts stop after 10 alerts in an hour, so a thermostat that keeps dropping out doesn't run up your bill. Hubitat notifications continue.
+### When to text (section 6)
+
+| Setting | What it does | Standard |
+|---|---|---|
+| Send a text when | Pick any of: thermostat offline, back online, Google sign-in stops working, Google can't be reached, Google working again, a change from Hubitat couldn't be sent | All |
+| Wait before texting | A problem that clears up in this time isn't texted. Failed changes are always texted right away | 5 minutes |
+| Remind me | Repeats the text while the problem lasts | Never |
+| Stop after | How many reminders to send; 0 keeps going | 3 |
+| Maximum alerts | Per hour or per day. Each alert goes to every number you listed | 10 per hour |
+| Quiet hours | No texts between these times. What still matters is texted when they end | Off |
+
+"Back online" and "working again" are only sent if you were texted about the problem.
+
+### What the texts say (section 7)
+
+Write your own wording for each kind of text, or leave it blank for the standard one. A preview shows under each box.
+
+| Placeholder | Becomes |
+|---|---|
+| `%hub%` | The hub's name |
+| `%thermostat%` | The thermostat's name |
+| `%reason%` | What happened, e.g. "is offline" |
+| `%temp%` `%humidity%` `%mode%` `%setpoint%` | Last known readings |
+| `%duration%` | How long the problem has lasted |
+| `%count%` | Text number for this problem (1, 2, 3...) |
+| `%time%` `%date%` | When the text was sent |
+
+Example: `%thermostat% at %hub% has been offline %duration%. It was %temp%, set to %setpoint%.`
+
+### Limits
+
 - Failed texts are retried after 1, 5 and 15 minutes.
 - The hub needs internet and power to send anything, so an outage at the house can't be reported.
 - These are not low-temperature alerts.
@@ -98,6 +127,7 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.2.0** (2026-12-28) - App 1.2.0: choose which texts are sent, custom wording, wait time, reminders, maximum per hour or day, quiet hours. Removed Hubitat notification devices. Driver unchanged.
 - **1.1.0** (2026-12-28) - App 1.1.0: alerts by text message through Twilio, with a test button. Driver unchanged.
 - **1.0.0** (2026-12-28) - Initial release: app 1.0.0, driver 1.0.0
 
