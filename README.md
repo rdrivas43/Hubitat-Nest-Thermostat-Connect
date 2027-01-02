@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.2.1 (app 1.2.1, driver 1.0.1). See [Changelog](#changelog).
+**Current version:** 1.2.2 (app 1.2.2, driver 1.1.0). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -111,6 +111,12 @@ Example: `%thermostat% at %hub% has been offline %duration%. It was %temp%, set 
 - **Fan "on" is a timer.** It runs for the time set in the device preferences (15 minutes by default), then returns to auto.
 - **Not offered by Google's API:** schedules, emergency heat, changing the Eco temperatures, and separate Nest Temperature Sensor readings.
 
+## Logging
+
+Each thermostat's device page has a **Logging** preference: warnings only, main changes (mode, Eco, setpoints, fan; the standard), or every change. Every change still shows under **Events**.
+
+The app logs real problems only. To see everything it does, including short Google hiccups and retries, turn on **Debug logging** in section 4; it turns itself off after 30 minutes.
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -134,6 +140,7 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.2.2** (2027-01-01) - App 1.2.2, driver 1.1.0: much quieter logs, with a Logging choice on each thermostat.
 - **1.2.1** (2026-12-28) - App 1.2.1, driver 1.0.1. Fixes regular updates being cancelled by one-off ones, temperatures ignored while a mode change was being retried, and repeated events for unchanged numbers. Fewer hub database writes, updates spaced under Google's limit, sign-in links expire after an hour.
 - **1.2.0** (2026-12-28) - App 1.2.0: choose which texts are sent, custom wording, wait time, reminders, maximum per hour or day, quiet hours. Removed Hubitat notification devices. Driver unchanged.
 - **1.1.0** (2026-12-28) - App 1.1.0: alerts by text message through Twilio, with a test button. Driver unchanged.

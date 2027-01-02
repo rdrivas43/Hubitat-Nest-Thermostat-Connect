@@ -3,8 +3,10 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.0.1
+ *  Version: 1.1.0
  *  Changelog:
+ *    1.1.0 (2027-01-01) - Quieter logs: by default only mode, Eco, setpoint and fan changes are logged.
+ *                         The new "Logging" preference replaces "Log changes".
  *    1.0.1 (2026-12-28) - Compares numbers as numbers, so 68 and 68.0 don't count as a change. Clear
  *                         warnings for missing values or a missing app instead of errors.
  *    1.0.0 (2026-12-28) - Initial release.
@@ -14,7 +16,8 @@
  */
 import groovy.transform.Field
 
-@Field static final String DRIVER_VERSION = "1.0.1"
+@Field static final String DRIVER_VERSION = "1.1.0"
+@Field static final List MAIN_CHANGES = ["thermostatMode", "ecoMode", "heatingSetpoint", "coolingSetpoint", "thermostatFanMode"]
 
 metadata {
     definition(name: "Nest Thermostat Connect Device", namespace: "rdrcode", author: "RDR",
@@ -43,7 +46,9 @@ metadata {
     preferences {
         input "fanMinutes", "number", title: "Fan run time (minutes)",
               description: "How long the fan runs when it is turned on", defaultValue: 15, range: "1..720"
-        input "txtEnable", "bool", title: "Log changes", defaultValue: true
+        input "logLevel", "enum", title: "Logging", defaultValue: "main",
+              description: "Warnings are always logged. Every change still shows under Events.",
+              options: ["none": "Warnings only", "main": "Mode, Eco, setpoint and fan changes", "all": "Every change, including temperature and humidity"]
     }
 }
 
@@ -129,7 +134,8 @@ void applyEvents(List events) {
         if (same(device.currentValue(e.name as String), e.value)) return
         String text = "${device.displayName} ${e.name} is ${e.value}${e.unit ?: ''}"
         sendEvent(e + [descriptionText: text])
-        if (settings.txtEnable != false && !(e.name in ["supportedThermostatModes", "supportedThermostatFanModes"])) log.info text
+        String level = settings.logLevel ?: "main"
+        if (level == "all" || (level == "main" && e.name in MAIN_CHANGES)) log.info text
     }
 }
 

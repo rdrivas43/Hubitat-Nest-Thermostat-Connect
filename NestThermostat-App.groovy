@@ -3,8 +3,10 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.2.1
+ *  Version: 1.2.2
  *  Changelog:
+ *    1.2.2 (2027-01-01) - Quieter logs: short Google hiccups, retries and startup are only logged with
+ *                         debug logging on. Problems that last are still logged. Use with driver 1.1.0.
  *    1.2.1 (2026-12-28) - Fix: one-off updates could cancel the regular ones, because both used the same
  *                         timer name. Fix: a temperature sent while a mode change is being retried now
  *                         waits for it. Fix: retries are dropped for thermostats removed from this hub.
@@ -36,7 +38,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.2.1"
+@Field static final String APP_VERSION  = "1.2.2"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -249,7 +251,7 @@ def uninstalled() {
 }
 
 def initialize() {
-    log.info "${APP_NAME} v${APP_VERSION} initialized"
+    logDebug "${APP_NAME} v${APP_VERSION} initialized"
     syncChildDevices()
     setChildStatus(atomicState.authError ? "re-authorization needed" : (atomicState.refreshToken ? "ok" : "not connected"))
     startPolling()
@@ -396,7 +398,7 @@ private String googleToken() {
                 }
             } else {
                 atomicState.nextTokenTry = now() + 20000L
-                log.warn "Google token refresh failed (will retry): ${errText(e)}"
+                logDebug "Google token refresh failed (will retry): ${errText(e)}"
             }
         }
     }
@@ -518,8 +520,9 @@ def handlePoll(resp, data) {
 private void pollFailed(String why) {
     int n = ((atomicState.pollFails ?: 0) as int) + 1
     atomicState.pollFails = n
-    log.warn "Couldn't get thermostat updates from Google (${n} in a row): ${why}"
-    if (n == FAILS_TO_ALERT) {
+    logDebug "Couldn't get thermostat updates from Google (${n} in a row): ${why}"
+    if (n == FAILS_TO_ALERT) {   // logged once per outage, not every minute
+        log.warn "${APP_NAME}: no thermostat updates from Google, ${n} tries in a row failed. Last reason: ${why}"
         setChildStatus("Google unreachable")
         problem("google", [type: "google", reason: "Google can't be reached"])
     }
@@ -722,7 +725,7 @@ def runAction(Map a) {
     }
     if (result == "retry") {
         if (again) {
-            log.warn "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
+            logDebug "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
             runIn(RETRY_SECONDS, "runAction", [data: a + [attempt: (a.attempt as int) + 1], overwrite: false])
         } else {
             problem("command:${id}:${a.kind}".toString(), [type: "command", id: id, reason: a.kind == "temps" ? "temperature" : a.kind])
