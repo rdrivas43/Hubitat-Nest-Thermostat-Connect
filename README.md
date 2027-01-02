@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.3.1 (app 1.3.0, driver 1.2.1). See [Changelog](#changelog).
+**Current version:** 1.4.0 (app 1.4.0, driver 1.2.1). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -167,7 +167,7 @@ The app logs real problems only. To see everything it does, turn on **Debug logg
 
 - Your Google and Twilio secrets are stored on your hub, not in this code. Hubitat doesn't encrypt them, so protect the hub with a login and keep hub backups private.
 - Use a Twilio API Key rather than your Auth Token. You can delete a key without affecting anything else.
-- The app has two addresses that can be reached from outside, and both need the app's access code. The Google sign-in return address also needs a one-time code that expires after an hour. The instant updates address does nothing unless you turn that on. Keep its URL private.
+- The app has two addresses that can be reached from outside, and both need the app's access code. The Google sign-in return address also needs a one-time code that expires after an hour. The instant updates address does nothing unless you turn that on. Keep its URL private. It has its own key. If it was exposed, tap **Replace address** in section 10 and paste the new one into Pub/Sub. An address set up before 1.4.0 has no key and keeps working until you replace it the same way.
 - Removing the app doesn't cancel its access at Google, because that would also sign out other apps on the same Google project. To cancel it, go to <https://myaccount.google.com/connections>.
 
 ## License
@@ -176,6 +176,7 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.4.0** (2027-01-01) - App 1.4.0. The instant updates address has its own key and can be replaced. Changes wait at most 10 seconds for Google instead of 20. Driver unchanged.
 - **1.3.1** (2027-01-01) - Driver 1.2.1: a separate switch for each logged item, so you can choose several. App unchanged.
 - **1.3.0** (2027-01-01) - App 1.3.0, driver 1.2.0.
   - New: low temperature and "heat not working" texts, temperature limits, optional instant updates, last update time, a check before a thermostat is removed, minimum temperature change, and a choice of what each device logs and how often.

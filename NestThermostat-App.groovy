@@ -3,8 +3,12 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.3.0
+ *  Version: 1.4.0
  *  Changelog:
+ *    1.4.0 (2027-01-01) - Instant updates have their own secret key, and a button replaces the address if it
+ *                         was exposed. An address set up before 1.4.0 keeps working until you replace it.
+ *                         Changes wait at most 10 seconds for Google instead of 20, so one slow answer
+ *                         holds up the rest for less time. Use with driver 1.2.1.
  *    1.3.0 (2027-01-01) - New: low temperature and "heat not working" texts, temperature limits, optional
  *                         instant updates (Google Pub/Sub), last update time, a check before a thermostat
  *                         is removed, minimum temperature change.
@@ -47,7 +51,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.3.0"
+@Field static final String APP_VERSION  = "1.4.0"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -59,6 +63,7 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final String TRAIT        = "sdm.devices.traits."
 @Field static final String COMMAND      = "sdm.devices.commands."
 @Field static final int HTTP_TIMEOUT    = 20      // seconds
+@Field static final int COMMAND_TIMEOUT = 10      // seconds; everything else waits while a change is sent
 @Field static final int RETRY_SECONDS   = 65      // just over Google's one-minute window
 @Field static final int MAX_ATTEMPTS    = 4
 @Field static final int FAILS_TO_ALERT  = 5       // failed updates in a row
@@ -140,6 +145,12 @@ def mainPage() {
                 }
             }
         }
+    }
+
+    if (!state.pushKey) {
+        state.pushKey = newSecret()
+        // Instant updates from before 1.4.0 use an address without a key. Keep it working until it's replaced.
+        state.pushKeyOptional = settings.pushEnabled == true
     }
 
     dynamicPage(name: "mainPage", title: APP_NAME, install: true, uninstall: true) {
@@ -287,6 +298,17 @@ def mainPage() {
                 if (settings.pushEnabled) {
                     paragraph "Needs extra setup in Google Cloud: see <i>Instant updates</i> in the README. Use this as the push endpoint URL:<br>" +
                               "<code style='word-break:break-all'>${esc(pushUrl())}</code><br><small>Keep this address private: it contains this app's access code.</small>"
+                    if (state.pushKeyOptional) {
+                        paragraph "<span style='color:#c47a00'>The address in Pub/Sub is from an older version and still works. " +
+                                  "To protect it with its own key, tap Replace address, then paste the new one into your Pub/Sub subscription.</span>"
+                    }
+                    if (((state.confirmPushKey ?: 0) as long) > now() - 120000L) {
+                        paragraph "<b>Replace the address?</b> Instant updates stop until you paste the new one into Pub/Sub. Regular updates carry on."
+                        input "pushKeyYes", "button", title: "Yes, replace it"
+                        input "pushKeyNo", "button", title: "Cancel"
+                    } else {
+                        input "pushKeyNew", "button", title: "Replace address"
+                    }
                     Object last = recall("lastEvent")
                     paragraph "<small>Last change received from Google: ${last ? esc(stamp(last as long)) : 'none since the hub started'}</small>"
                 }
@@ -307,6 +329,24 @@ private String summary(Map t) {
 def appButtonHandler(btn) {
     if (btn == "discover") discoverThermostats()
     if (btn == "testAlert") sendTestText()
+    if (btn == "pushKeyNew") state.confirmPushKey = now()
+    if (btn == "pushKeyNo") state.remove("confirmPushKey")
+    if (btn == "pushKeyYes") {
+        state.remove("confirmPushKey")
+        replacePushAddress()
+    }
+}
+
+private String newSecret() { return UUID.randomUUID().toString().replace("-", "") }
+
+// New key and new access code, so nothing in the old address works any more
+private void replacePushAddress() {
+    state.pushKey = newSecret()
+    state.pushKeyOptional = false
+    try {
+        state.accessToken = createAccessToken()
+    } catch (e) { log.warn "${APP_NAME}: couldn't replace the access code: ${e.message}" }
+    log.warn "${APP_NAME}: the instant updates address was replaced. Paste the new one into Google Pub/Sub."
 }
 
 private void sendTestText() {
@@ -924,16 +964,22 @@ private BigDecimal limitFix(String which, tempC) {
 /*  Instant updates (Google Pub/Sub push)                              */
 /* ------------------------------------------------------------------ */
 
-private String pushUrl() { return "${getFullApiServerUrl()}/nestEvent?access_token=${state.accessToken}" }
+private String pushUrl() { return "${getFullApiServerUrl()}/nestEvent?access_token=${state.accessToken}&key=${state.pushKey}" }
 
 // Always answers 200: anything else makes Google send the same message again and again
 def handleEvent() {
     try {
-        if (settings.pushEnabled) applyEvent(request?.JSON)
+        if (settings.pushEnabled && pushKeyOk(params.key)) applyEvent(request?.JSON)
     } catch (e) {
         logDebug "Couldn't use an instant update: ${e.message}"
     }
     return render(contentType: "application/json", status: 200, data: "{}")
+}
+
+private boolean pushKeyOk(key) {
+    if (!state.pushKey || (state.pushKeyOptional && !key) || key?.toString() == state.pushKey) return true
+    logDebug "Ignored an instant update with a missing or wrong key"
+    return false
 }
 
 private void applyEvent(body) {
@@ -1169,7 +1215,7 @@ private String sendCommand(String id, String command, Map params, boolean retrie
     }
     try {
         httpPost([uri: SDM_BASE, path: "${enterprise()}/devices/${id}:executeCommand".toString(),
-                  timeout: HTTP_TIMEOUT, requestContentType: "application/json", contentType: "application/json",
+                  timeout: COMMAND_TIMEOUT, requestContentType: "application/json", contentType: "application/json",
                   headers: [Authorization: "Bearer ${token}".toString()],
                   body: JsonOutput.toJson([command: COMMAND + command, params: params])]) { }
         atomicState.lastCommand = now()
