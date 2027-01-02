@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.3.0 (app 1.3.0, driver 1.2.0). See [Changelog](#changelog).
+**Current version:** 1.3.1 (app 1.3.0, driver 1.2.1). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -146,8 +146,8 @@ If Nest Camera Stream uses the same Device Access project, changing that project
 On each thermostat's device page, under **Preferences**:
 
 - **Log changes:** on or off.
-- **What to log:** pick any of temperature, humidity, mode, Eco, setpoints, heating/cooling/idle, fan, online/offline and Google connection. The standard is mode, Eco, heating and cooling setpoints and fan.
 - **How often to log:** right away, or at most every 5 minutes up to once a day. With a time chosen, everything that changed is logged on one line with its latest value, and nothing is logged if nothing changed.
+- **Log: ...** a switch for each item: temperature, humidity, mode, Eco, setpoints, heating/cooling/idle, fan, online/offline and Google connection. Turn on as many as you like. Mode, Eco, heating and cooling setpoints and fan start on.
 
 Warnings are always logged, and every change still shows under **Events**.
 
@@ -176,6 +176,7 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.3.1** (2027-01-01) - Driver 1.2.1: a separate switch for each logged item, so you can choose several. App unchanged.
 - **1.3.0** (2027-01-01) - App 1.3.0, driver 1.2.0.
   - New: low temperature and "heat not working" texts, temperature limits, optional instant updates, last update time, a check before a thermostat is removed, minimum temperature change, and a choice of what each device logs and how often.
   - Fixed: tapping Done cancelled waiting retries; changes Google refused weren't texted; outages took too long to notice with slower updates; the status was reset during an outage; outdated "couldn't be sent" texts.

@@ -3,8 +3,10 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.2.0
+ *  Version: 1.2.1
  *  Changelog:
+ *    1.2.1 (2027-01-01) - Each logged item has its own switch, because the device page only allowed one
+ *                         pick from the list.
  *    1.2.0 (2027-01-01) - Choose which items are logged, and how often.
  *    1.1.0 (2027-01-01) - Quieter logs: by default only mode, Eco, setpoint and fan changes are logged.
  *                         The new "Logging" preference replaces "Log changes".
@@ -17,7 +19,7 @@
  */
 import groovy.transform.Field
 
-@Field static final String DRIVER_VERSION = "1.2.0"
+@Field static final String DRIVER_VERSION = "1.2.1"
 @Field static final List MAIN_CHANGES = ["thermostatMode", "ecoMode", "heatingSetpoint", "coolingSetpoint", "thermostatFanMode"]   // logged unless chosen otherwise
 @Field static final Map LOG_ITEMS = [
     temperature: "Temperature", humidity: "Humidity", thermostatMode: "Mode", ecoMode: "Eco on/off",
@@ -55,11 +57,14 @@ metadata {
               description: "How long the fan runs when it is turned on", defaultValue: 15, range: "1..720"
         input "logChanges", "bool", title: "Log changes",
               description: "Warnings are always logged. Every change still shows under Events.", defaultValue: true
-        input "logItems", "enum", title: "What to log", multiple: true, options: LOG_ITEMS, defaultValue: MAIN_CHANGES
         input "logEvery", "enum", title: "How often to log", defaultValue: "0",
               options: ["0": "Right away, every change", "5": "At most every 5 minutes", "15": "At most every 15 minutes",
                         "30": "At most every 30 minutes", "60": "At most every hour", "180": "At most every 3 hours",
                         "360": "At most every 6 hours", "720": "At most every 12 hours", "1440": "At most once a day"]
+        // One switch each: the device page doesn't handle picking several items from a list
+        LOG_ITEMS.each { name, title ->
+            input "log_${name}".toString(), "bool", title: "Log: ${title}".toString(), defaultValue: MAIN_CHANGES.contains(name)
+        }
     }
 }
 
@@ -69,7 +74,7 @@ void updated() {
     // Start fresh with the new logging choices
     unschedule("logSummary")
     state.remove("toLog")
-    device.removeSetting("logLevel")   // used in 1.1.0
+    ["logLevel", "logItems"].each { device.removeSetting(it) }   // used in 1.1.0 and 1.2.0
 }
 
 private void updateVersion() {
@@ -159,9 +164,8 @@ void applyEvents(List events) {
 
 private boolean wantsLog(String name) {
     if (settings.logChanges == false || !LOG_ITEMS.containsKey(name)) return false
-    if (settings.logItems != null) return (settings.logItems as List).contains(name)
-    // Not chosen yet: follow the 1.1.0 setting if there is one
-    return settings.logLevel == "all" || (settings.logLevel != "none" && MAIN_CHANGES.contains(name))
+    def choice = settings["log_${name}".toString()]
+    return choice == null ? MAIN_CHANGES.contains(name) : choice.toString() == "true"
 }
 
 private void logChange(String name, String text) {
