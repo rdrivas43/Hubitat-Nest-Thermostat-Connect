@@ -3,8 +3,9 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.1.0
+ *  Version: 1.2.0
  *  Changelog:
+ *    1.2.0 (2027-01-01) - Choose which items are logged, and how often.
  *    1.1.0 (2027-01-01) - Quieter logs: by default only mode, Eco, setpoint and fan changes are logged.
  *                         The new "Logging" preference replaces "Log changes".
  *    1.0.1 (2026-12-28) - Compares numbers as numbers, so 68 and 68.0 don't count as a change. Clear
@@ -16,8 +17,14 @@
  */
 import groovy.transform.Field
 
-@Field static final String DRIVER_VERSION = "1.1.0"
-@Field static final List MAIN_CHANGES = ["thermostatMode", "ecoMode", "heatingSetpoint", "coolingSetpoint", "thermostatFanMode"]
+@Field static final String DRIVER_VERSION = "1.2.0"
+@Field static final List MAIN_CHANGES = ["thermostatMode", "ecoMode", "heatingSetpoint", "coolingSetpoint", "thermostatFanMode"]   // logged unless chosen otherwise
+@Field static final Map LOG_ITEMS = [
+    temperature: "Temperature", humidity: "Humidity", thermostatMode: "Mode", ecoMode: "Eco on/off",
+    heatingSetpoint: "Heating setpoint", coolingSetpoint: "Cooling setpoint", thermostatSetpoint: "Active setpoint",
+    ecoHeatingSetpoint: "Eco heating setpoint", ecoCoolingSetpoint: "Eco cooling setpoint",
+    thermostatOperatingState: "Heating / cooling / idle", thermostatFanMode: "Fan", fanTimerEnds: "Fan timer end",
+    healthStatus: "Online / offline", status: "Google connection"]
 
 metadata {
     definition(name: "Nest Thermostat Connect Device", namespace: "rdrcode", author: "RDR",
@@ -46,14 +53,24 @@ metadata {
     preferences {
         input "fanMinutes", "number", title: "Fan run time (minutes)",
               description: "How long the fan runs when it is turned on", defaultValue: 15, range: "1..720"
-        input "logLevel", "enum", title: "Logging", defaultValue: "main",
-              description: "Warnings are always logged. Every change still shows under Events.",
-              options: ["none": "Warnings only", "main": "Mode, Eco, setpoint and fan changes", "all": "Every change, including temperature and humidity"]
+        input "logChanges", "bool", title: "Log changes",
+              description: "Warnings are always logged. Every change still shows under Events.", defaultValue: true
+        input "logItems", "enum", title: "What to log", multiple: true, options: LOG_ITEMS, defaultValue: MAIN_CHANGES
+        input "logEvery", "enum", title: "How often to log", defaultValue: "0",
+              options: ["0": "Right away, every change", "5": "At most every 5 minutes", "15": "At most every 15 minutes",
+                        "30": "At most every 30 minutes", "60": "At most every hour", "180": "At most every 3 hours",
+                        "360": "At most every 6 hours", "720": "At most every 12 hours", "1440": "At most once a day"]
     }
 }
 
 void installed() { updateVersion() }
-void updated()   { updateVersion() }
+void updated() {
+    updateVersion()
+    // Start fresh with the new logging choices
+    unschedule("logSummary")
+    state.remove("toLog")
+    device.removeSetting("logLevel")   // used in 1.1.0
+}
 
 private void updateVersion() {
     if (device.getDataValue("driverVersion") != DRIVER_VERSION) device.updateDataValue("driverVersion", DRIVER_VERSION)
@@ -134,9 +151,39 @@ void applyEvents(List events) {
         if (same(device.currentValue(e.name as String), e.value)) return
         String text = "${device.displayName} ${e.name} is ${e.value}${e.unit ?: ''}"
         sendEvent(e + [descriptionText: text])
-        String level = settings.logLevel ?: "main"
-        if (level == "all" || (level == "main" && e.name in MAIN_CHANGES)) log.info text
+        logChange(e.name as String, text)
     }
+}
+
+/* ---- Logging ---- */
+
+private boolean wantsLog(String name) {
+    if (settings.logChanges == false || !LOG_ITEMS.containsKey(name)) return false
+    if (settings.logItems != null) return (settings.logItems as List).contains(name)
+    // Not chosen yet: follow the 1.1.0 setting if there is one
+    return settings.logLevel == "all" || (settings.logLevel != "none" && MAIN_CHANGES.contains(name))
+}
+
+private void logChange(String name, String text) {
+    if (!wantsLog(name)) return
+    int minutes = (settings.logEvery ?: "0") as int
+    if (minutes == 0) {
+        log.info text
+        return
+    }
+    List waiting = state.toLog ?: []
+    if (!waiting) runIn(minutes * 60, "logSummary")
+    if (!waiting.contains(name)) state.toLog = waiting + [name]
+}
+
+// One line with the latest value of everything that changed since the last one
+void logSummary() {
+    List names = (state.toLog ?: []).findAll { wantsLog(it as String) }
+    state.remove("toLog")
+    if (names) log.info "${device.displayName}: " + names.collect { String n ->
+        def latest = device.currentState(n)
+        return "${LOG_ITEMS[n]} ${latest?.value}${latest?.unit ?: ''}"
+    }.join(", ")
 }
 
 private boolean same(a, b) {

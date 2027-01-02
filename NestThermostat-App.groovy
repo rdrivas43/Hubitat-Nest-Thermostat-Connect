@@ -3,8 +3,17 @@
  *  https://github.com/rdrivas43/Hubitat-Nest-Thermostat-Connect
  *  License: GPL-3.0
  *
- *  Version: 1.2.2
+ *  Version: 1.3.0
  *  Changelog:
+ *    1.3.0 (2027-01-01) - New: low temperature and "heat not working" texts, temperature limits, optional
+ *                         instant updates (Google Pub/Sub), last update time, a check before a thermostat
+ *                         is removed, minimum temperature change.
+ *                         Fixes: tapping Done no longer cancels waiting retries; changes Google refuses are
+ *                         texted too; Google outages are noticed in about 5 minutes at any update setting;
+ *                         Done no longer resets the status during an outage; "couldn't be sent" texts are
+ *                         dropped if a later change worked. Phone numbers are masked in every log line,
+ *                         test texts are limited, and changed Google credentials are pointed out.
+ *                         Devices are only touched when something changed. Use with driver 1.2.0.
  *    1.2.2 (2027-01-01) - Quieter logs: short Google hiccups, retries and startup are only logged with
  *                         debug logging on. Problems that last are still logged. Use with driver 1.1.0.
  *    1.2.1 (2026-12-28) - Fix: one-off updates could cancel the regular ones, because both used the same
@@ -38,7 +47,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-@Field static final String APP_VERSION  = "1.2.2"
+@Field static final String APP_VERSION  = "1.3.0"
 @Field static final String APP_NAME     = "Nest Thermostat Connect"
 @Field static final String CHILD_DRIVER = "Nest Thermostat Connect Device"
 @Field static final String NAMESPACE    = "rdrcode"
@@ -63,15 +72,29 @@ import java.util.concurrent.ConcurrentHashMap
     google   : "Google can't be reached",
     recovered: "Google is working again",
     command  : "A change from Hubitat couldn't be sent"]
+// Switched on and off in section 8 rather than in the "Send a text when" list
+@Field static final Map HOUSE_TEXTS = [
+    cold     : "Low temperature",
+    coldover : "Low temperature is over",
+    noheat   : "Heat isn't warming the house",
+    heatover : "Heat problem is over"]
+// Which text says that a problem is over
+@Field static final Map OVER_TEXT = [offline: "online", signin: "recovered", google: "recovered", cold: "coldover", noheat: "heatover"]
 @Field static final Map TEXT_DEFAULTS = [
     offline  : "%hub%: %thermostat% %reason%. Last temperature %temp%.",
     online   : "%hub%: %thermostat% is back online.",
     signin   : "%hub%: Google sign-in for the Nest thermostats has expired. Open Nest Thermostat Connect in Hubitat and tap Re-authorize.",
     google   : "%hub%: Hubitat can't reach the Nest thermostats through Google. They keep running on their own.",
     recovered: "%hub%: The Nest thermostats are connected to Google again.",
-    command  : "%hub%: The %reason% change for %thermostat% could not be sent."]
+    command  : "%hub%: The %reason% change for %thermostat% could not be sent.",
+    cold     : "%hub%: LOW TEMPERATURE. %thermostat% %reason%. It is %temp%, set to %setpoint%.",
+    coldover : "%hub%: %thermostat% has warmed back up to %temp%.",
+    noheat   : "%hub%: CHECK THE HEAT. %thermostat% %reason%. It is %temp%, set to %setpoint%.",
+    heatover : "%hub%: %thermostat% is warming up again or has stopped heating. It is %temp%."]
 // Setpoint changes waiting to be sent, so dragging a slider sends one command
 @Field static ConcurrentHashMap<String, BigDecimal> pendingTemps = new ConcurrentHashMap<>()
+// Short-lived notes kept in memory, to save hub database writes. Losing them in a reboot does no harm.
+@Field static ConcurrentHashMap<String, Object> memory = new ConcurrentHashMap<>()
 
 definition(
     name: "Nest Thermostat Connect",
@@ -93,6 +116,7 @@ preferences {
 
 mappings {
     path("/handleAuth") { action: [GET: "handleAuth"] }
+    path("/nestEvent") { action: [POST: "handleEvent"] }
 }
 
 /* ------------------------------------------------------------------ */
@@ -129,10 +153,12 @@ def mainPage() {
 
         if (settings.projectId && settings.clientId && settings.clientSecret) {
             section("2. Authorize") {
-                if (atomicState.refreshToken && atomicState.authError) {
+                if (atomicState.refreshToken && atomicState.authFor && atomicState.authFor != credentialsId()) {
+                    paragraph "<span style='color:red'>✖ The Project ID or Client ID changed since you connected. Tap Re-authorize to use the new ones.</span>"
+                } else if (atomicState.refreshToken && atomicState.authError) {
                     paragraph "<span style='color:red'>✖ ${esc(atomicState.authError)}</span>"
                 } else if (atomicState.refreshToken) {
-                    paragraph "<span style='color:green'>✔ Connected to Google</span>"
+                    paragraph "<span style='color:green'>✔ Connected to Google</span><br><small>Last update: ${esc(lastUpdateText())}</small>"
                 } else {
                     paragraph "Not connected yet."
                 }
@@ -150,6 +176,12 @@ def mainPage() {
                 if (known) {
                     input "selected", "enum", title: "Thermostats to add to this hub", options: known,
                           multiple: true, required: false, submitOnChange: true
+                    List removing = removedDevices()
+                    if (removing) {
+                        paragraph "<span style='color:red'><b>This will delete: ${esc(removing*.displayName.join(', '))}.</b> " +
+                                  "Rules and dashboards that use it will stop working.</span>"
+                        input "confirmRemove", "bool", title: "Yes, delete it when I tap Done (otherwise it stays)", defaultValue: false, submitOnChange: true
+                    }
                 } else {
                     paragraph "No thermostats found yet. Tap <i>Refresh thermostat list</i>."
                 }
@@ -163,6 +195,8 @@ def mainPage() {
                       options: ["1": "1 minute", "5": "5 minutes", "10": "10 minutes"], defaultValue: "1", required: true
                 input "exitEco", "bool", defaultValue: false,
                       title: "Turn Eco off when Hubitat changes a temperature (otherwise the change is ignored during Eco)"
+                input "tempStep", "enum", title: "Update the temperature in Hubitat when it changes by", defaultValue: "0.1", required: true,
+                      options: ["0.1": "0.1° (every change)", "0.5": "0.5°", "1": "1°"]
                 input "logEnable", "bool", title: "Debug logging (turns off after 30 minutes)", defaultValue: false
             }
         }
@@ -177,6 +211,7 @@ def mainPage() {
                 input "twilioTo", "text", title: "Send to (+16175551234, separate several with commas)", required: true, submitOnChange: true
                 twilioProblems().each { paragraph "<span style='color:red'>Check: ${esc(it)}</span>" }
                 input "testAlert", "button", title: "Send a test text"
+                if (atomicState.testNote) paragraph "<small>${esc(atomicState.testNote)}</small>"
                 recipients().each { to ->
                     String r = atomicState.smsResults?.get(to)
                     if (r) paragraph "<small>Last text to ${esc(mask(to))}: ${esc(r)}</small>"
@@ -205,10 +240,55 @@ def mainPage() {
                 paragraph "<small>Leave a box blank to use the standard wording. You can use: <b>%hub%</b>, <b>%thermostat%</b>, <b>%reason%</b>, " +
                           "<b>%temp%</b>, <b>%humidity%</b>, <b>%mode%</b>, <b>%setpoint%</b> (last known readings), <b>%duration%</b> (how long it has lasted), " +
                           "<b>%count%</b> (text number for this problem), <b>%time%</b>, <b>%date%</b>.</small>"
-                TEXT_TYPES.each { type, title ->
+                (TEXT_TYPES + HOUSE_TEXTS).each { type, title ->
                     if (!wantsText(type)) return
                     input "text_${type}".toString(), "text", title: title, description: TEXT_DEFAULTS[type], required: false, submitOnChange: true
                     paragraph "<small>Preview: ${esc(buildText(type, sampleProblem(type)))}</small>"
+                }
+            }
+        }
+
+        if (atomicState.refreshToken) {
+            String deg = "°${location.temperatureScale}"
+            section("8. Watch the house") {
+                if (!settings.twilioEnabled) {
+                    paragraph "Turn on text alerts in section 5 to use this."
+                } else {
+                    input "coldEnabled", "bool", title: "Text me when the house gets too cold", defaultValue: false, submitOnChange: true
+                    if (settings.coldEnabled) {
+                        input "lowTemp", "decimal", title: "Too cold is below (${deg})", required: true, defaultValue: usesF() ? 55 : 13
+                    }
+                    input "noHeatEnabled", "bool", title: "Text me when the heat is running but the house isn't warming up", defaultValue: false, submitOnChange: true
+                    if (settings.noHeatEnabled) {
+                        input "noHeatMinutes", "number", title: "After this many minutes of heating without getting warmer", defaultValue: 90, range: "30..600", required: true
+                        paragraph "<small>Only counts while the house is at least ${usesF() ? '2°F' : '1°C'} below the set temperature. Use a longer time for slow heat, such as radiant floors.</small>"
+                    }
+                    if (settings.coldEnabled || settings.noHeatEnabled) {
+                        input "quietUrgent", "bool", title: "Send these right away, even in quiet hours or after the maximum is reached", defaultValue: true
+                    }
+                    paragraph "<small>These need Google, the internet and power at the house. Keep a separate sensor alert as a backup.</small>"
+                }
+            }
+            section("9. Temperature limits") {
+                input "limitsEnabled", "bool", title: "Keep the set temperatures within limits", defaultValue: false, submitOnChange: true
+                if (settings.limitsEnabled) {
+                    input "heatMin", "decimal", title: "Lowest heat setting (${deg})", required: false, width: 6, submitOnChange: true
+                    input "heatMax", "decimal", title: "Highest heat setting (${deg})", required: false, width: 6, submitOnChange: true
+                    input "coolMin", "decimal", title: "Lowest cool setting (${deg})", required: false, width: 6, submitOnChange: true
+                    input "coolMax", "decimal", title: "Highest cool setting (${deg})", required: false, width: 6, submitOnChange: true
+                    String wrong = limitsProblem()
+                    if (wrong) paragraph "<span style='color:red'>Limits are not in use: ${esc(wrong)}</span>"
+                    paragraph "<small>Blank means no limit. A setting outside the limits is put back at the next update, whoever changed it, " +
+                              "Hubitat rules included. This doesn't stop anyone from turning the thermostat off or switching on Eco.</small>"
+                }
+            }
+            section("10. Instant updates (optional)") {
+                input "pushEnabled", "bool", title: "Let Google send changes as they happen", defaultValue: false, submitOnChange: true
+                if (settings.pushEnabled) {
+                    paragraph "Needs extra setup in Google Cloud: see <i>Instant updates</i> in the README. Use this as the push endpoint URL:<br>" +
+                              "<code style='word-break:break-all'>${esc(pushUrl())}</code><br><small>Keep this address private: it contains this app's access code.</small>"
+                    Object last = recall("lastEvent")
+                    paragraph "<small>Last change received from Google: ${last ? esc(stamp(last as long)) : 'none since the hub started'}</small>"
                 }
             }
         }
@@ -226,11 +306,36 @@ private String summary(Map t) {
 
 def appButtonHandler(btn) {
     if (btn == "discover") discoverThermostats()
-    if (btn == "testAlert") {
-        List problems = twilioProblems()
-        if (problems) log.warn "${APP_NAME}: test text not sent: ${problems.join('; ')}"
-        else sendText("TEST - " + buildText("offline", sampleProblem("offline")))
+    if (btn == "testAlert") sendTestText()
+}
+
+private void sendTestText() {
+    List problems = twilioProblems()
+    List tests = (recall("tests") ?: []).findAll { (it as long) > now() - 3600000L }
+    if (problems) {
+        atomicState.testNote = "Not sent: ${problems.join('; ')}".toString()
+    } else if (tests && now() - (tests[-1] as long) < 30000L) {
+        atomicState.testNote = "Not sent: wait 30 seconds between test texts."
+    } else if (tests.size() >= 10) {
+        atomicState.testNote = "Not sent: 10 test texts in the last hour is the most."
+    } else {
+        remember("tests", tests + [now()])
+        atomicState.testNote = "Test sent at ${stamp(now())}. Reopen this page in a minute to see if it was delivered.".toString()
+        sendText("TEST - " + buildText("offline", sampleProblem("offline")))
     }
+}
+
+private void remember(String key, Object value) { memory.put("${app.id}:${key}".toString(), value) }
+private Object recall(String key) { return memory.get("${app.id}:${key}".toString()) }
+private void forget(String key) { memory.remove("${app.id}:${key}".toString()) }
+
+private String stamp(long ms) { return new Date(ms).format("MMM d h:mm a", location.timeZone) }
+
+private String lastUpdateText() {
+    Object last = recall("lastGood")
+    String text = last ? stamp(last as long) : "none since the hub started"
+    int fails = (atomicState.pollFails ?: 0) as int
+    return fails ? "${text} (the last ${fails >= FAILS_TO_ALERT ? 'few tries' : 'try'} failed)" : text
 }
 
 /* ------------------------------------------------------------------ */
@@ -240,7 +345,8 @@ def appButtonHandler(btn) {
 def installed() { initialize() }
 
 def updated() {
-    unschedule()
+    // Only the timers set up again below. Retries and texts that are waiting must survive tapping Done.
+    ["regularPoll", "pollGoogle", "logsOff"].each { unschedule(it) }
     initialize()
 }
 
@@ -252,8 +358,10 @@ def uninstalled() {
 
 def initialize() {
     logDebug "${APP_NAME} v${APP_VERSION} initialized"
+    if (keepUnconfirmed()) return
     syncChildDevices()
-    setChildStatus(atomicState.authError ? "re-authorization needed" : (atomicState.refreshToken ? "ok" : "not connected"))
+    ids().each { forget("shown:${it}".toString()) }   // bring the devices fully up to date once
+    setChildStatus(currentStatus())
     startPolling()
     app.removeSetting("notifyDevices")   // used up to 1.1.0
     // Forget thermostats that are no longer on this hub, and numbers that are no longer texted
@@ -261,10 +369,43 @@ def initialize() {
     atomicState.snaps = (atomicState.snaps ?: [:]).findAll { k, v -> ids().contains(k) }
     atomicState.latest = (atomicState.latest ?: [:]).findAll { k, v -> ids().contains(k.tokenize(":")[0]) }
     atomicState.smsResults = (atomicState.smsResults ?: [:]).findAll { k, v -> recipients().contains(k) }
-    atomicState.modeRetry = [:]
-    runIn(1, "sendPendingTemps")   // in case saving the page cancelled the timer for one
+    atomicState.heatWatch = (atomicState.heatWatch ?: [:]).findAll { k, v -> ids().contains(k) }
+    atomicState.testNote = null
     runIn(3, "checkProblems")
     if (settings.logEnable) runIn(1800, "logsOff")
+}
+
+private String currentStatus() {
+    if (atomicState.authError) return "re-authorization needed"
+    if (!atomicState.refreshToken) return "not connected"
+    return ((atomicState.pollFails ?: 0) as int) >= FAILS_TO_ALERT ? "Google unreachable" : "ok"
+}
+
+private List removedDevices() {
+    List keep = ids().collect { dni(it as String) }
+    return getChildDevices().findAll { !keep.contains(it.deviceNetworkId) }
+}
+
+// A thermostat was unticked without confirming: tick it again, then start over with the corrected list
+private boolean keepUnconfirmed() {
+    boolean confirmed = settings.confirmRemove == true
+    List removing = removedDevices()
+    app.removeSetting("confirmRemove")
+    if (!removing || confirmed) return false
+    log.warn "${APP_NAME}: kept ${removing*.displayName.join(', ')}. To delete, untick it and confirm on the app page."
+    app.updateSetting("selected", [type: "enum", value: ids() + removing.collect { idOf(it.deviceNetworkId) }])
+    runIn(1, "restart")
+    return true
+}
+
+def restart() {
+    // If the list couldn't be corrected, leave every device alone rather than delete one
+    if (removedDevices()) {
+        log.error "${APP_NAME}: couldn't restore the thermostat list. Open the app, check section 3 and tap Done."
+        startPolling()
+    } else {
+        initialize()
+    }
 }
 
 private void startPolling() {
@@ -367,7 +508,8 @@ private void postToken(Map extra) {
         atomicState.googleTokenExpires = now() + ((resp.data.expires_in ?: 3600) as long) * 1000L
         if (resp.data.refresh_token) atomicState.refreshToken = resp.data.refresh_token
     }
-    atomicState.nextTokenTry = 0
+    if (atomicState.nextTokenTry) atomicState.nextTokenTry = 0
+    if (extra.code || !atomicState.authFor) atomicState.authFor = credentialsId()
     if (atomicState.authError) {
         atomicState.authError = null
         setChildStatus("ok")
@@ -375,6 +517,8 @@ private void postToken(Map extra) {
         problemOver("signin")
     }
 }
+
+private String credentialsId() { return "${settings.projectId?.trim()}|${settings.clientId?.trim()}".toString() }
 
 private boolean tokenValid(long marginMs) {
     return atomicState.googleToken && now() < ((atomicState.googleTokenExpires ?: 0) as long) - marginMs
@@ -462,7 +606,7 @@ def requestPoll() { pollSoon(1) }
 
 // An extra update, at least 20 seconds after the last one to stay inside Google's list limit
 private void pollSoon(int seconds) {
-    long since = (now() - ((atomicState.lastPoll ?: 0) as long)).intdiv(1000L)
+    long since = (now() - ((recall("lastPoll") ?: 0) as long)).intdiv(1000L)
     runIn(Math.max(seconds, Math.min(20, 20 - since) as int), "pollGoogle")
 }
 
@@ -471,7 +615,7 @@ def regularPoll() { pollGoogle() }
 
 def pollGoogle() {
     if (!atomicState.refreshToken || !ids()) return
-    atomicState.lastPoll = now()
+    remember("lastPoll", now())
     String token = googleToken()
     if (!token) {
         if (!atomicState.authError) pollFailed("no Google access token")
@@ -496,13 +640,6 @@ def handlePoll(resp, data) {
         pollSoon(6)
         return
     }
-    if (((atomicState.pollFails ?: 0) as int) >= FAILS_TO_ALERT) {
-        setChildStatus("ok")
-        log.info "${APP_NAME}: Google can be reached again"
-        problemOver("google")
-    }
-    if (atomicState.pollFails) atomicState.pollFails = 0
-
     List devices
     try {
         devices = (resp.getJson()?.devices ?: []).findAll { isThermostat(it) }
@@ -510,16 +647,31 @@ def handlePoll(resp, data) {
         pollFailed("unreadable answer: ${e.message}")
         return
     }
+    int fails = (atomicState.pollFails ?: 0) as int
+    if (fails) atomicState.pollFails = 0
+    if (fails >= FAILS_TO_ALERT) {
+        setChildStatus("ok")
+        log.info "${APP_NAME}: Google can be reached again"
+        problemOver("google")
+    }
+    remember("lastGood", now())
+
     List found = saveSnapshots(devices.findAll { ids().contains(lastPart(it.name)) })
     ids().each { id ->
-        if (found.contains(id)) publish(id as String)
+        if (found.contains(id)) {
+            publish(id as String)
+            watchHouse(id as String)
+        }
         else setHealth(id as String, false, "is no longer in Google's device list. Re-authorize and switch it on")
     }
 }
 
 private void pollFailed(String why) {
     int n = ((atomicState.pollFails ?: 0) as int) + 1
+    if (n > FAILS_TO_ALERT) return   // already dealt with
     atomicState.pollFails = n
+    // Try every minute until it's clear whether this is a real outage
+    if (n < FAILS_TO_ALERT && (settings.pollMinutes ?: "1") != "1") runIn(60, "pollGoogle")
     logDebug "Couldn't get thermostat updates from Google (${n} in a row): ${why}"
     if (n == FAILS_TO_ALERT) {   // logged once per outage, not every minute
         log.warn "${APP_NAME}: no thermostat updates from Google, ${n} tries in a row failed. Last reason: ${why}"
@@ -536,25 +688,29 @@ private String lastPart(name) { return name.toString().tokenize("/").last() }
 /* ------------------------------------------------------------------ */
 
 Map parseThermostat(dev) {
-    Map tr = dev.traits ?: [:]
-    Map eco = tr[TRAIT + "ThermostatEco"] ?: [:]
-    Map mode = tr[TRAIT + "ThermostatMode"] ?: [:]
-    Map sp = tr[TRAIT + "ThermostatTemperatureSetpoint"] ?: [:]
-    Map fan = tr[TRAIT + "Fan"] ?: [:]
-    return [online  : tr[TRAIT + "Connectivity"]?.status != "OFFLINE",
-            ambientC: tr[TRAIT + "Temperature"]?.ambientTemperatureCelsius,
-            humidity: tr[TRAIT + "Humidity"]?.ambientHumidityPercent,
-            mode    : mode.mode,
-            modes   : mode.availableModes ?: [],
-            eco     : eco.mode == "MANUAL_ECO",
-            ecoHeatC: eco.heatCelsius,
-            ecoCoolC: eco.coolCelsius,
-            hvac    : tr[TRAIT + "ThermostatHvac"]?.status,
-            heatC   : sp.heatCelsius,
-            coolC   : sp.coolCelsius,
-            hasFan  : fan.timerMode != null,
-            fanOn   : fan.timerMode == "ON",
-            fanEnds : fan.timerMode == "ON" ? fan.timerTimeout : null]
+    return [online: true, modes: [], eco: false, hasFan: false, fanOn: false] + traitChanges(dev.traits ?: [:])
+}
+
+// Only what these traits say. A full device has them all, an instant update just the ones that changed.
+Map traitChanges(Map tr) {
+    Map m = [:]
+    def t = tr[TRAIT + "Connectivity"]
+    if (t) m.online = t.status != "OFFLINE"
+    t = tr[TRAIT + "Temperature"]
+    if (t) m.ambientC = t.ambientTemperatureCelsius
+    t = tr[TRAIT + "Humidity"]
+    if (t) m.humidity = t.ambientHumidityPercent
+    t = tr[TRAIT + "ThermostatMode"]
+    if (t) m += [mode: t.mode] + (t.availableModes ? [modes: t.availableModes] : [:])
+    t = tr[TRAIT + "ThermostatEco"]
+    if (t) m += [eco: t.mode == "MANUAL_ECO", ecoHeatC: t.heatCelsius, ecoCoolC: t.coolCelsius]
+    t = tr[TRAIT + "ThermostatHvac"]
+    if (t) m.hvac = t.status
+    t = tr[TRAIT + "ThermostatTemperatureSetpoint"]
+    if (t) m += [heatC: t.heatCelsius, coolC: t.coolCelsius]
+    t = tr[TRAIT + "Fan"]
+    if (t) m += [hasFan: t.timerMode != null, fanOn: t.timerMode == "ON", fanEnds: t.timerMode == "ON" ? t.timerTimeout : null]
+    return m
 }
 
 private List saveSnapshots(List devices) {
@@ -590,8 +746,21 @@ private void publish(String id) {
     def d = getChildDevice(dni(id))
     Map t = snapshot(id)
     if (!d || !t) return
-    d.applyEvents(buildEvents(t))
+    List events = buildEvents(t)
+    events.each { Map e -> if (e.name == "temperature") e.value = steadyTemp(d, e.value as BigDecimal) }
+    String showing = events.collect { "${it.name}=${it.value}" }.join("|")
+    if (recall("shown:${id}".toString()) != showing) {   // most updates change nothing
+        d.applyEvents(events)
+        remember("shown:${id}".toString(), showing)
+    }
     setHealth(id, t.online as boolean, "is offline")
+}
+
+// Keeps showing the old temperature until it has moved by the chosen amount
+private BigDecimal steadyTemp(d, BigDecimal temp) {
+    BigDecimal step = (settings.tempStep ?: "0.1") as BigDecimal
+    def shown = step > 0.1 ? d.currentValue("temperature") : null
+    return shown != null && (temp - (shown as BigDecimal)).abs() < step ? shown as BigDecimal : temp
 }
 
 List buildEvents(Map t) {
@@ -663,6 +832,149 @@ BigDecimal toCelsius(temp) {
 private BigDecimal minGap() { return usesF() ? 1.6666 : 1.5 }
 
 /* ------------------------------------------------------------------ */
+/*  Watching the house: low temperature, heat not working, limits      */
+/* ------------------------------------------------------------------ */
+
+// Runs on real readings from Google only, never on what we expect after a command
+private void watchHouse(String id) {
+    Map t = snapshot(id)
+    if (!t) return
+    if (t.online && t.ambientC != null) watchCold(id, t)
+    watchHeat(id, t)
+    if (t.online) enforceLimits(id, t)
+}
+
+private void watchCold(String id, Map t) {
+    String key = "cold:${id}".toString()
+    BigDecimal limit = settings.coldEnabled && settings.lowTemp != null ? settings.lowTemp as BigDecimal : null
+    BigDecimal temp = toHub(t.ambientC, 1)
+    if (limit == null || temp >= limit + 1) problemOver(key)   // a full degree, so it doesn't go back and forth
+    else if (temp < limit) problem(key, [type: "cold", id: id, reason: "is below ${limit.stripTrailingZeros().toPlainString()} ${location.temperatureScale}".toString()])
+}
+
+// at: when the house last got warmer (or heating began), lowC: the lowest temperature since
+private void watchHeat(String id, Map t) {
+    String key = "noheat:${id}".toString()
+    Map all = atomicState.heatWatch ?: [:]
+    Map w = all[id]
+    if (!settings.noHeatEnabled || t.hvac != "HEATING" || !t.online || t.ambientC == null) {
+        if (w) { all.remove(id); atomicState.heatWatch = all }
+        if (!settings.noHeatEnabled || (t.online && t.hvac != "HEATING")) problemOver(key)
+        return
+    }
+    BigDecimal temp = t.ambientC as BigDecimal
+    if (!w || temp >= (w.lowC as BigDecimal) + 0.5) {
+        all[id] = [at: now(), lowC: temp]
+        atomicState.heatWatch = all
+        if (w) problemOver(key)
+        return
+    }
+    if (temp < (w.lowC as BigDecimal)) {
+        all[id] = [at: w.at, lowC: temp]
+        atomicState.heatWatch = all
+    }
+    int minutes = (settings.noHeatMinutes ?: 90) as int
+    def target = t.eco ? t.ecoHeatC : t.heatC
+    if (target != null && temp <= (target as BigDecimal) - 1.0 && now() - (w.at as long) >= minutes * 60000L) {
+        problem(key, [type: "noheat", id: id, reason: "has been heating for ${minutes} minutes without getting warmer".toString()])
+    }
+}
+
+private BigDecimal limitC(String name) { return settings[name] == null ? null : toCelsius(settings[name]) }
+
+private String limitsProblem() {
+    BigDecimal hMin = limitC("heatMin"), hMax = limitC("heatMax"), cMin = limitC("coolMin"), cMax = limitC("coolMax")
+    if ([hMin, hMax, cMin, cMax].any { it != null && (it < MIN_C || it > MAX_C) }) return "Nest accepts ${usesF() ? '50 to 90°F' : '9 to 32°C'}"
+    if (hMin != null && hMax != null && hMin > hMax) return "the lowest heat setting is above the highest"
+    if (cMin != null && cMax != null && cMin > cMax) return "the lowest cool setting is above the highest"
+    if (hMin != null && cMax != null && cMax - hMin < minGap() - 0.001) return "the highest cool setting must be at least ${usesF() ? '3°F' : '1.5°C'} above the lowest heat setting"
+    return null
+}
+
+// which: "heat" or "cool"
+private BigDecimal withinLimits(String which, BigDecimal tempC) {
+    if (!settings.limitsEnabled || tempC == null || limitsProblem()) return tempC
+    BigDecimal low = limitC(which + "Min"), high = limitC(which + "Max")
+    if (low != null && tempC < low) return low
+    if (high != null && tempC > high) return high
+    return tempC
+}
+
+private void enforceLimits(String id, Map t) {
+    if (!settings.limitsEnabled || t.eco) return
+    Map want = [:]
+    if (t.mode in ["HEAT", "HEATCOOL"]) want.heat = limitFix("heat", t.heatC)
+    if (t.mode in ["COOL", "HEATCOOL"]) want.cool = limitFix("cool", t.coolC)
+    want = want.findAll { k, v -> v != null }
+    if (!want) return
+    // Spaced out, so a tug-of-war can't use up Google's command allowance
+    if (now() - ((recall("limited:${id}".toString()) ?: 0) as long) < 180000L) return
+    remember("limited:${id}".toString(), now())
+    log.info "${nameOf(id)}: set temperature is outside the limits, putting it back to ${want.collect { k, v -> "${k} ${setpointToHub(v)}°" }.join(', ')}"
+    startAction(id, "temps", want + [auto: true])
+}
+
+private BigDecimal limitFix(String which, tempC) {
+    if (tempC == null) return null
+    BigDecimal is = tempC as BigDecimal, ok = withinLimits(which, is)
+    return (ok - is).abs() > 0.05 ? ok : null
+}
+
+/* ------------------------------------------------------------------ */
+/*  Instant updates (Google Pub/Sub push)                              */
+/* ------------------------------------------------------------------ */
+
+private String pushUrl() { return "${getFullApiServerUrl()}/nestEvent?access_token=${state.accessToken}" }
+
+// Always answers 200: anything else makes Google send the same message again and again
+def handleEvent() {
+    try {
+        if (settings.pushEnabled) applyEvent(request?.JSON)
+    } catch (e) {
+        logDebug "Couldn't use an instant update: ${e.message}"
+    }
+    return render(contentType: "application/json", status: 200, data: "{}")
+}
+
+private void applyEvent(body) {
+    String packed = body?.message?.data
+    if (!packed || packed.length() > 100000) return
+    def event = new JsonSlurper().parseText(new String(packed.decodeBase64(), "UTF-8"))
+    def update = event?.resourceUpdate
+    String name = update?.name ?: ""
+    if (!name.startsWith("enterprises/${settings.projectId.trim()}/devices/".toString())) return
+    String id = lastPart(name)
+    if (!ids().contains(id) || !update.traits) return   // another thermostat, or a camera
+    Long at = eventTime(event.timestamp)
+    // Too old, or from before our own last command: the regular update covers it
+    if (at == null || now() - at > 600000L || at < ((atomicState.lastCommand ?: 0) as long)) return
+    remember("lastEvent", now())
+    if (!snapshot(id)) { pollSoon(1); return }
+    // Google doesn't promise to send them in order
+    Map traits = update.traits.findAll { k, v ->
+        String seen = "event:${id}:${k}".toString()
+        if (at < ((recall(seen) ?: 0) as long)) return false
+        remember(seen, at)
+        return true
+    }
+    Map changes = traitChanges(traits)
+    if (!changes) return
+    logDebug "${nameOf(id)}: instant update ${changes}"
+    updateSnapshot(id, changes)
+    watchHouse(id)
+    if (changes.containsKey("mode") || changes.containsKey("eco")) pollSoon(3)   // the other settings change with these
+}
+
+// "2027-01-01T20:34:56.123456Z" to milliseconds
+Long eventTime(t) {
+    String text = t?.toString()
+    if (!text || text.length() < 20) return null
+    long ms = Date.parse("yyyy-MM-dd'T'HH:mm:ssZ", text.substring(0, 19) + "+0000").time
+    String part = text.charAt(19) == '.' as char ? text.substring(20).replaceAll(/[^0-9].*/, "") : ""
+    return ms + (part ? (part + "00").substring(0, 3) as int : 0)
+}
+
+/* ------------------------------------------------------------------ */
 /*  Commands from the devices                                          */
 /* ------------------------------------------------------------------ */
 
@@ -682,7 +994,11 @@ def childSetpoints(String dni, heatTemp, coolTemp) {
         log.warn "${nameOf(id)}: temperature change ignored. Nest accepts ${usesF() ? '50 to 90°F' : '9 to 32°C'}."
         return
     }
-    temps.each { k, v -> pendingTemps.put(pendingKey(id, k as String), v as BigDecimal) }
+    temps.each { k, v ->
+        BigDecimal ok = withinLimits(k as String, v as BigDecimal)
+        if (ok != v) log.info "${nameOf(id)}: ${k} setting changed to ${setpointToHub(ok)}° to stay within the limits"
+        pendingTemps.put(pendingKey(id, k as String), ok)
+    }
     runInMillis(1200, "sendPendingTemps")
 }
 
@@ -723,12 +1039,14 @@ def runAction(Map a) {
         if (again) waiting[id] = now() else waiting.remove(id)
         atomicState.modeRetry = waiting
     }
-    if (result == "retry") {
+    String key = "command:${id}:${a.kind}".toString()
+    if (result == "ok" && atomicState.problems?.get(key)) saveProblem(key, null)   // an earlier failure no longer matters
+    if (result == "retry" || result == "refused") {
         if (again) {
             logDebug "${nameOf(id)}: Google didn't take the ${a.kind} change, trying again in ${RETRY_SECONDS} seconds"
             runIn(RETRY_SECONDS, "runAction", [data: a + [attempt: (a.attempt as int) + 1], overwrite: false])
-        } else {
-            problem("command:${id}:${a.kind}".toString(), [type: "command", id: id, reason: a.kind == "temps" ? "temperature" : a.kind])
+        } else if (!a.want.auto) {
+            problem(key, [type: "command", id: id, reason: a.kind == "temps" ? "temperature" : a.kind])
         }
     }
     pollSoon(6)
@@ -797,7 +1115,7 @@ private String doTemps(String id, Map want) {
     } else if (t.mode == "HEATCOOL") {
         Map range = resolveRange(h, c, t.heatC as BigDecimal, t.coolC as BigDecimal)
         if (!range) {
-            log.warn "${nameOf(id)}: temperature change ignored. Cool must be at least ${usesF() ? '3°F' : '1.5°C'} above heat, within Nest's range."
+            if (!want.auto) log.warn "${nameOf(id)}: temperature change ignored. Cool must be at least ${usesF() ? '3°F' : '1.5°C'} above heat, within Nest's range."
             return "fail"
         }
         r = sendCommand(id, "ThermostatTemperatureSetpoint.SetRange", [heatCelsius: range.heat, coolCelsius: range.cool])
@@ -841,7 +1159,8 @@ private boolean fetchOne(String id) {
     }
 }
 
-// Returns "ok", "retry" (rate limit, network, Google trouble) or "fail" (Google said no)
+// Returns "ok", "retry" (rate limit, network, Google trouble), "refused" (Google said no)
+// or "fail" (signed out, which has its own alert)
 private String sendCommand(String id, String command, Map params, boolean retried = false) {
     String token = googleToken()
     if (!token) {
@@ -863,7 +1182,7 @@ private String sendCommand(String id, String command, Map params, boolean retrie
             return sendCommand(id, command, params, true)
         }
         log.warn "${nameOf(id)}: ${command} failed: ${errText(e)}"
-        return (code == 0 || code == 408 || code == 429 || code >= 500) ? "retry" : "fail"
+        return (code == 0 || code == 408 || code == 429 || code >= 500) ? "retry" : "refused"
     }
 }
 
@@ -889,13 +1208,17 @@ private void problemOver(String key) {
     Map all = atomicState.problems ?: [:]
     Map p = all[key]
     if (!p || p.over) return
-    if (p.id) log.info "${nameOf(p.id)} is back online"
+    if (p.id) log.info "${nameOf(p.id)} ${[offline: 'is back online', cold: 'has warmed back up', noheat: 'heat problem is over'][p.type] ?: 'is fine again'}"
     all[key] = p + [over: true]
     atomicState.problems = all
     runIn(1, "checkProblems")
 }
 
-private boolean wantsText(String type) { return settings.textTypes == null || (settings.textTypes as List).contains(type) }
+private boolean wantsText(String type) {
+    if (type in ["cold", "coldover"]) return settings.coldEnabled == true
+    if (type in ["noheat", "heatover"]) return settings.noHeatEnabled == true
+    return settings.textTypes == null || (settings.textTypes as List).contains(type)
+}
 
 // Sends whatever is due, then schedules itself for the next thing
 def checkProblems() {
@@ -908,7 +1231,7 @@ def checkProblems() {
     keys.each { String key ->
         Map p = atomicState.problems[key]
         if (!p) return
-        String type = p.over ? (p.type == "offline" ? "online" : "recovered") : p.type
+        String type = p.over ? OVER_TEXT[p.type] : p.type
         // Over: only worth a text if we texted about the problem in the first place
         if (p.over && (!ready || !p.sent || !wantsText(type))) { saveProblem(key, null); return }
         if (!ready || !wantsText(type)) {
@@ -918,7 +1241,7 @@ def checkProblems() {
         Long due = p.over ? 0L : dueAt(p)
         if (due == null) return
         if (due > now()) { waits << due - now(); return }
-        long blocked = blockedFor()
+        long blocked = HOUSE_TEXTS.containsKey(type) && settings.quietUrgent != false ? 0L : blockedFor()
         if (blocked > 0) {
             logDebug "Text held back for ${(blocked / 60000L) as int} min (quiet hours or maximum reached): ${type}"
             waits << blocked
@@ -938,7 +1261,7 @@ def checkProblems() {
 // When the next text about this problem is due, or null if there won't be one
 private Long dueAt(Map p) {
     if (!(p.sent as int)) {
-        return p.type == "command" ? 0L : (p.since as long) + ((settings.waitMinutes == null ? 5 : settings.waitMinutes) as long) * 60000L
+        return p.type == "command" || HOUSE_TEXTS.containsKey(p.type) ? 0L : (p.since as long) + ((settings.waitMinutes == null ? 5 : settings.waitMinutes) as long) * 60000L
     }
     long every = (settings.remindMinutes ?: "0") as long
     int max = (settings.maxReminders == null ? 3 : settings.maxReminders) as int
@@ -996,7 +1319,7 @@ private String buildText(String type, Map p) {
                   thermostat: p.id ? nameOf(p.id) : "Nest thermostats",
                   reason    : p.reason,
                   temp      : t.ambientC != null ? "${toHub(t.ambientC, 1)}${unit}" : "unknown",
-                  humidity  : t.humidity != null ? "${t.humidity}%" : "unknown",
+                  humidity  : t.humidity != null ? "${(t.humidity as BigDecimal).setScale(0, BigDecimal.ROUND_HALF_UP)}%" : "unknown",
                   mode      : t.mode ? hubMode(t.mode) + (t.eco ? " (Eco)" : "") : "unknown",
                   setpoint  : target,
                   duration  : durationText(now() - (p.since as long)),
@@ -1011,12 +1334,13 @@ private String durationText(long ms) {
     int m = (ms / 60000L) as int
     if (m < 60) return "${m} min"
     if (m < 1440) return "${m.intdiv(60)} hr ${m % 60} min"
-    return "${m.intdiv(1440)} days ${m.intdiv(60) % 24} hr"
+    return "${m.intdiv(1440)} day${m.intdiv(1440) == 1 ? '' : 's'} ${m.intdiv(60) % 24} hr"
 }
 
 private Map sampleProblem(String type) {
-    return [type: type, id: type in ["offline", "online", "command"] ? (ids() ? ids()[0] : null) : null, sent: 1, since: now() - 600000L,
-            reason: type == "command" ? "temperature" : (type == "offline" ? "is offline" : TEXT_TYPES[type])]
+    return [type: type, id: !(type in ["signin", "google", "recovered"]) ? (ids() ? ids()[0] : null) : null, sent: 1, since: now() - 600000L,
+            reason: type == "command" ? "temperature" : ([offline: "is offline", cold: "is below the limit",
+                    noheat: "has been heating for ${settings.noHeatMinutes ?: 90} minutes without getting warmer"][type] ?: TEXT_TYPES[type])]
 }
 
 /* ------------------------------------------------------------------ */
@@ -1035,7 +1359,7 @@ private List twilioProblems() {
     if (!settings.twilioToken) p << "API Key Secret or Auth Token is missing"
     if (!(from ==~ /\+\d{8,15}/ || from.startsWith("MG"))) p << "From should look like +16175551234, or start with MG"
     if (!recipients()) p << "add at least one number to text"
-    recipients().findAll { !(it ==~ /\+\d{8,15}/) }.each { p << "${it} should look like +16175551234".toString() }
+    recipients().findAll { !(it ==~ /\+\d{8,15}/) }.each { p << "the number ${mask(it)} should look like +16175551234".toString() }
     return p
 }
 

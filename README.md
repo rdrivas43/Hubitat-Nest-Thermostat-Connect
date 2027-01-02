@@ -1,6 +1,6 @@
 # Nest Thermostat Connect for Hubitat
 
-**Current version:** 1.2.2 (app 1.2.2, driver 1.1.0). See [Changelog](#changelog).
+**Current version:** 1.3.0 (app 1.3.0, driver 1.2.0). See [Changelog](#changelog).
 
 Control Nest thermostats from Hubitat, including the Nest Learning Thermostat (4th gen), through Google's Smart Device Management (SDM) API.
 
@@ -72,7 +72,7 @@ Then tap **Send a test text** and reopen the page after a minute to see whether 
 | Setting | What it does | Standard |
 |---|---|---|
 | Send a text when | Pick any of: thermostat offline, back online, Google sign-in stops working, Google can't be reached, Google working again, a change from Hubitat couldn't be sent | All |
-| Wait before texting | A problem that clears up in this time isn't texted. Failed changes are always texted right away | 5 minutes |
+| Wait before texting | A problem that clears up in this time isn't texted. Failed changes and house alerts (section 8) are always texted right away | 5 minutes |
 | Remind me | Repeats the text while the problem lasts | Never |
 | Stop after | How many reminders to send; 0 keeps going | 3 |
 | Maximum alerts | Per hour or per day. Each alert goes to every number you listed | 10 per hour |
@@ -100,7 +100,6 @@ Example: `%thermostat% at %hub% has been offline %duration%. It was %temp%, set 
 
 - Failed texts are retried after 1, 5 and 15 minutes.
 - The hub needs internet and power to send anything, so an outage at the house can't be reported.
-- These are not low-temperature alerts.
 
 ## Good to know
 
@@ -111,11 +110,48 @@ Example: `%thermostat% at %hub% has been offline %duration%. It was %temp%, set 
 - **Fan "on" is a timer.** It runs for the time set in the device preferences (15 minutes by default), then returns to auto.
 - **Not offered by Google's API:** schedules, emergency heat, changing the Eco temperatures, and separate Nest Temperature Sensor readings.
 
+## Watch the house (section 8)
+
+Needs text alerts. Both are off until you turn them on.
+
+- **Too cold:** texts you when the temperature drops below the one you choose. It's over when the house is a full degree above it.
+- **Heat isn't warming the house:** texts you when the heat has been running for a while (90 minutes unless changed), the house hasn't gained about 1 °F (0.5 °C), and it's at least 2 °F (1 °C) below the set temperature. Use a longer time for slow heat such as radiant floors.
+
+These are sent right away, even in quiet hours or after the maximum is reached, unless you turn that off.
+
+**Keep a separate sensor alert as a backup.** These alerts need Google, the internet and power at the house.
+
+## Temperature limits (section 9)
+
+Set a lowest and highest heat and cool setting. A setting outside them is put back at the next update, at most once every 3 minutes, whoever changed it, Hubitat rules included. This doesn't stop anyone from turning the thermostat off or switching on Eco.
+
+## Instant updates (section 10, optional)
+
+Normally the app asks Google for changes every minute. With instant updates Google sends them as they happen. Google may charge for Pub/Sub above its free allowance; a few thermostats use very little.
+
+1. In [Google Cloud Pub/Sub](https://console.cloud.google.com/cloudpubsub/topic/list), select this hub's Google Cloud project and click **Create topic**. Name it `nest-events` and untick **Add a default subscription**.
+2. On the topic's page, click **Add principal**. Enter `sdm-publisher@googlegroups.com`, choose the role **Pub/Sub Publisher** and save.
+3. Copy the full topic name, like `projects/your-project/topics/nest-events`.
+4. In the [Device Access Console](https://console.nest.google.com/device-access), open this hub's project, choose **Enable events with Pub/Sub topic** and paste the topic name.
+5. In the Hubitat app, section 10, turn on instant updates and copy the push endpoint URL.
+6. Back in Pub/Sub, open the topic and click **Create subscription**. Choose **Push**, paste the URL and create it.
+7. In the Hubitat app, tap **Refresh thermostat list**, then **Done**.
+
+Change the temperature at the thermostat to test it. Section 10 shows when the last change arrived. Once it works, you can set the regular updates to every 5 or 10 minutes. They stay on as a backup, but temperature limits and house alerts can then react more slowly if an instant update is missed.
+
+If Nest Camera Stream uses the same Device Access project, changing that project's topic can affect it.
+
 ## Logging
 
-Each thermostat's device page has a **Logging** preference: warnings only, main changes (mode, Eco, setpoints, fan; the standard), or every change. Every change still shows under **Events**.
+On each thermostat's device page, under **Preferences**:
 
-The app logs real problems only. To see everything it does, including short Google hiccups and retries, turn on **Debug logging** in section 4; it turns itself off after 30 minutes.
+- **Log changes:** on or off.
+- **What to log:** pick any of temperature, humidity, mode, Eco, setpoints, heating/cooling/idle, fan, online/offline and Google connection. The standard is mode, Eco, heating and cooling setpoints and fan.
+- **How often to log:** right away, or at most every 5 minutes up to once a day. With a time chosen, everything that changed is logged on one line with its latest value, and nothing is logged if nothing changed.
+
+Warnings are always logged, and every change still shows under **Events**.
+
+The app logs real problems only. To see everything it does, turn on **Debug logging** in section 4; it turns itself off after 30 minutes.
 
 ## Troubleshooting
 
@@ -131,7 +167,7 @@ The app logs real problems only. To see everything it does, including short Goog
 
 - Your Google and Twilio secrets are stored on your hub, not in this code. Hubitat doesn't encrypt them, so protect the hub with a login and keep hub backups private.
 - Use a Twilio API Key rather than your Auth Token. You can delete a key without affecting anything else.
-- The only page this app exposes is the Google sign-in return address. It needs a one-time code that works once and expires after an hour.
+- The app has two addresses that can be reached from outside, and both need the app's access code. The Google sign-in return address also needs a one-time code that expires after an hour. The instant updates address does nothing unless you turn that on. Keep its URL private.
 - Removing the app doesn't cancel its access at Google, because that would also sign out other apps on the same Google project. To cancel it, go to <https://myaccount.google.com/connections>.
 
 ## License
@@ -140,6 +176,10 @@ GPL-3.0. See `LICENSE`.
 
 ## Changelog
 
+- **1.3.0** (2027-01-01) - App 1.3.0, driver 1.2.0.
+  - New: low temperature and "heat not working" texts, temperature limits, optional instant updates, last update time, a check before a thermostat is removed, minimum temperature change, and a choice of what each device logs and how often.
+  - Fixed: tapping Done cancelled waiting retries; changes Google refused weren't texted; outages took too long to notice with slower updates; the status was reset during an outage; outdated "couldn't be sent" texts.
+  - Security and performance: phone numbers masked in every log line, test texts limited, changed Google credentials pointed out, devices updated only when something changed.
 - **1.2.2** (2027-01-01) - App 1.2.2, driver 1.1.0: much quieter logs, with a Logging choice on each thermostat.
 - **1.2.1** (2026-12-28) - App 1.2.1, driver 1.0.1. Fixes regular updates being cancelled by one-off ones, temperatures ignored while a mode change was being retried, and repeated events for unchanged numbers. Fewer hub database writes, updates spaced under Google's limit, sign-in links expire after an hour.
 - **1.2.0** (2026-12-28) - App 1.2.0: choose which texts are sent, custom wording, wait time, reminders, maximum per hour or day, quiet hours. Removed Hubitat notification devices. Driver unchanged.
